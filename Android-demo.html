@@ -1,0 +1,23 @@
+<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Spidey · Android demo</title>
+<style>body{background:#101927;color:white;margin:8%;font:17px/1.6 system-ui}input,a,button{display:block;padding:12px;margin:12px 0;border-radius:10px;font:inherit;max-width:90%}a,button{background:#74ecd2;color:#101927}a[hidden]{display:none}</style>
+<h1>Spidey · ஸ்பைடி</h1>
+One temporary contact · No upload
+<input id=person placeholder="Name e.g. Amma">
+<input id=phone type=tel placeholder="Phone with country code">
+<input id=command placeholder="Call Amma">
+Use your keyboard mic or type “Call Amma”, “Amma ku call pannu”, “அம்மா அழை” or “YouTube Java”. Match the name exactly.
+<button id=check>Preview action</button>
+<p id=statusText></p><a hidden id=action></a>
+<script>
+const get=id=>document.getElementById(id),val=id=>get(id).value.trim().toLowerCase(),a=get('action')
+document.oninput=()=>{a.hidden=true;get('statusText').textContent=''}
+get('check').onclick=()=>{
+ const n=val('person'),p=val('phone').replace(/[ ()-]/g,''),c=val('command').replace(/[.?!]+$/,'')
+ a.hidden=true
+ if(c.startsWith('youtube ')){a.href='https://www.youtube.com/results?search_query='+encodeURIComponent(c.slice(8));a.textContent='Search '+c}
+ else if(n && /^\+?[0-9]{7,15}$/.test(p)&&['call '+n,n+' ku call pannu',n+' அழை'].includes(c)){a.href='tel:'+p;a.textContent='Open dialer · '+n+' '+p}
+ else {get('statusText').textContent='Check the command, exact name and number.';return}
+ a.hidden=false;get('statusText').textContent='Check the destination before tapping.'
+}
+</script>

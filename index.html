@@ -1,0 +1,51 @@
+<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width, initial-scale=1">
+<title>Spidey · Personal assistant</title>
+<style>
+body{background:#101927;color:#edf4ff;font:17px/1.6 system-ui;margin:7vh auto;padding:0 5%;max-width:730px}
+h1{font-size:44px;margin:0}small,a{color:#74ecd2}
+textarea,select,button,article{background:#1b2a40;color:inherit;border:1px solid #43546b;border-radius:13px;padding:12px;font:inherit}
+textarea{width:100%;box-sizing:border-box;margin-top:20px}div,nav{display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin:14px 0}
+button,a{cursor:pointer}#ask{background:#74ecd2;color:#102432;font-weight:bold;flex:1}
+article{white-space:pre-wrap;overflow-wrap:anywhere;min-height:80px}label{font-size:15px}
+</style>
+<small>PERSONAL ASSISTANT &nbsp; / &nbsp; MODE_LABEL</small>
+<h1>Spidey <small>ஸ்பைடி</small></h1>
+<div><label>Speak <select id=mic><option value=en-IN>English</option><option value=ta-IN>தமிழ்</option></select></label>
+<label>Reply <select id=lang><option value=en>English</option><option value=ta>தமிழ்</option></select></label></div>
+<textarea id=q rows=4 maxlength=12000 placeholder="Ask in Tamil, Tanglish or English…" aria-label="Question"></textarea>
+<div><button id=talk>🎙 Dictate</button><button id=ask>Ask</button><button id=clear>Clear</button></div>
+<div><label><input type=checkbox id=detail> Step by step</label><label><input type=checkbox id=voice> Read aloud</label><button id=stop>Stop voice</button></div>
+<article id=out aria-live=polite>Try “Hello”, “மணி என்ன” or “YouTube Tamil melodies”. Review dictated text before pressing Ask.</article>
+<nav><a href="https://mail.google.com/" target=_blank rel=noopener>Gmail ↗</a><a href="https://web.whatsapp.com/" target=_blank rel=noopener>WhatsApp Web ↗</a><a href="https://youtube.com/" target=_blank rel=noopener>YouTube ↗</a></nav>
+<script>
+const el=id=>document.getElementById(id), q=el('q'), out=el('out'), ask=el('ask'), talk=el('talk')
+const stopVoice=()=>window.speechSynthesis?.cancel()
+el('stop').onclick=stopVoice
+el('clear').onclick=()=>{stopVoice();q.value='';out.textContent=''}
+talk.onclick=()=>{
+ const R=window.SpeechRecognition||window.webkitSpeechRecognition
+ if(!R){out.textContent='Dictation unavailable. Try Chrome or type instead.';return}
+ const r=new R();r.lang=el('mic').value
+ r.onresult=e=>{q.value=e.results[0][0].transcript;out.textContent='Review and press Ask.'}
+ r.onerror=e=>out.textContent='Dictation error: '+e.error
+ r.onend=()=>{talk.disabled=false;talk.textContent='🎙 Dictate'}
+ r.start();talk.disabled=true;talk.textContent='Listening…'
+}
+ask.onclick=async()=>{
+ const text=q.value.trim(),lang=el('lang').value
+ if(!text)return
+ stopVoice()
+ const match=text.match(/^(?:youtube|யூடியூப்)\s+(.+)$/i)
+ if(match){const a=document.createElement('a');a.href='https://www.youtube.com/results?search_query='+encodeURIComponent(match[1]);a.textContent='Search YouTube for '+match[1];a.target='_blank';a.rel='noopener';out.replaceChildren(a);return}
+ ask.disabled=el('clear').disabled=true;out.textContent='Thinking…'
+ try{
+ const res=await fetch('/ask',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({q:text,lang,detail:el('detail').checked})})
+ if(!res.ok)throw Error()
+ out.textContent=await res.text()
+ }catch{out.textContent='Request failed. Check the local server.'}
+ finally{ask.disabled=el('clear').disabled=false}
+ if(el('voice').checked && window.speechSynthesis){
+ const s=new SpeechSynthesisUtterance(out.textContent);s.lang=lang==='ta'?'ta-IN':'en-IN'
+ speechSynthesis.speak(s)}
+}
+</script>
