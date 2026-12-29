@@ -1,0 +1,20 @@
+# Machine settings, keys and conversation data
+.env
+.env.*
+!.env.example
+/spidey_config.json
+/ai/user_profile.json
+/voice/voice_config.json
+/voice/voice_history.json
+/windows_agent/audit_log.jsonl
+*.corrupt.bak
+*.tmp
+*.log
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+/windows_agent/control_settings.json
+/ai/tasks.sqlite3*
+/dist/Spidey-source.zip
