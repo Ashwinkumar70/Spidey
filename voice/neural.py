@@ -40,7 +40,7 @@ def _model(name):
 _WORDS = {
     'ashwin': 'ˈæʃwɪn', 'spidey': 'ˈspaɪdi', 'notepad': 'ˈnoʊtpæd',
     'youtube': 'ˈjuːtuːb', 'ai': 'eɪ aɪ', 'vscode': 'viː ɛs koʊd',
-    'gemini': 'ˈdʒɛmɪnaɪ', 'chatgpt': 'tʃæt dʒiː piː tiː',
+    'hey': 'hˈeɪ', 'gemini': 'ˈdʒɛmɪnaɪ', 'chatgpt': 'tʃæt dʒiː piː tiː',
     'search': 'sˈɜːtʃ', 'your': 'jɔːɹ', 'you': 'juː', 'ready': 'ɹˈɛdi',
     'document': 'dˈɑːkjʊmənt', 'opened': 'ˈoʊpənd', "i'm": 'aɪm',
     'browser': 'bɹˈaʊzɚ', 'folder': 'fˈoʊldɚ', 'windows': 'wˈɪndoʊz',

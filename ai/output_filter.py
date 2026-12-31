@@ -92,12 +92,13 @@ class ReasoningOutputFilter:
 
             # Single-line or incomplete leading line
             if not final:
-                if len(rem) < 200 and (
+                if (
                     LEADING_MONOLOGUE_RE.match(rem)
                     or any(
                         prefix.startswith(rem.lower())
                         for prefix in (
-                            'okay,', 'let me', "let's", 'first, i', 'the user',
+                            'okay, the user', "okay, let's", 'okay, let me',
+                            'okay, so i', 'okay, i need', 'let me', "let's", 'first, i', 'the user',
                             'i should', 'we are given', 'important constraints',
                             'we must', 'the instructions', 'instructions say',
                         )

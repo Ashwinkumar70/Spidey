@@ -12,6 +12,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     'models': {
         'openai': None,
         'gemini': None,
+        'nvidia': None,
         'ollama': 'qwen3:4b',
     },
     'auto_fallback': False,
@@ -28,15 +29,15 @@ def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
             if isinstance(raw, dict):
                 if raw.get('mode') in ('cloud', 'local'):
                     cfg['mode'] = raw['mode']
-                if raw.get('provider') in ('openai', 'gemini', 'ollama'):
+                if raw.get('provider') in ('openai', 'gemini', 'ollama', 'nvidia', 'auto'):
                     cfg['provider'] = raw['provider']
                 if isinstance(raw.get('models'), dict):
-                    for k in ('openai', 'gemini', 'ollama'):
+                    for k in ('openai', 'gemini', 'ollama', 'nvidia'):
                         if k in raw['models']:
                             cfg['models'][k] = raw['models'][k]
                 if isinstance(raw.get('auto_fallback'), bool):
                     cfg['auto_fallback'] = raw['auto_fallback']
-                if raw.get('fallback_provider') in ('openai', 'gemini', 'ollama'):
+                if raw.get('fallback_provider') in ('openai', 'gemini', 'ollama', 'nvidia'):
                     cfg['fallback_provider'] = raw['fallback_provider']
     except (OSError, ValueError):
         pass
@@ -50,6 +51,7 @@ def save_config(cfg: Dict[str, Any], path: Optional[Path] = None) -> None:
         'provider': cfg.get('provider', 'openai'),
         'models': {
             'openai': (cfg.get('models') or {}).get('openai'),
+            'nvidia': (cfg.get('models') or {}).get('nvidia'),
             'gemini': (cfg.get('models') or {}).get('gemini'),
             'ollama': (cfg.get('models') or {}).get('ollama', 'qwen3:4b'),
         },

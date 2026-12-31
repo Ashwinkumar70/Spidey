@@ -1,1 +1,1 @@
-"""SPIDEY Stage 1 — Local Hybrid Desktop Voice Agent package."""
+"""Desktop voice recognition, local speech synthesis and listener UI."""

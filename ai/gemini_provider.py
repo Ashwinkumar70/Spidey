@@ -12,8 +12,7 @@ DEFAULT_GEMINI_MODEL = os.getenv('GEMINI_MODEL', 'gemini-3.5-flash-lite')
 
 def _redact_key(msg: str) -> str:
     msg = re.sub(r'\b(?:AIza[0-9A-Za-z_-]{10,}|AQ\.[A-Za-z0-9_-]{10,})', '[REDACTED_KEY]', msg)
-    msg = re.sub(r'key=[A-Za-z0-9._-]+', 'key=[REDACTED]', msg, flags=re.I)
-    return msg
+    return re.sub(r'key=[A-Za-z0-9._-]+', 'key=[REDACTED]', msg, flags=re.I)
 
 
 def _extract_error_details(exc: Exception) -> Dict[str, object]:

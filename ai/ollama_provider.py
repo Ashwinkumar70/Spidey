@@ -31,7 +31,6 @@ class OllamaProvider:
             with self._opener().open(req, timeout=2.0) as resp:
                 data = json.load(resp)
             models = [m.get('name', '') for m in data.get('models', []) if m.get('name')]
-            has_model = any(m == target_model or m.split(':')[0] == target_model.split(':')[0] and m == target_model for m in models)
             return {
                 'connected': True,
                 'models': models,

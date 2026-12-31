@@ -28,11 +28,13 @@ def default_voice_config() -> Dict[str, Any]:
         'sample_rate': 16000,
         'stt_model': 'tiny',
         'stt_language': 'auto',
+        'stt_names': '',
         'tts_voice_id': '',
         'tts_rate': 175,
         'tts_volume': 1.0,
         'listen_timeout_s': 10.0,
         'silence_duration_s': 0.75,
+        'command_pause_s': 1.1,
         'floating_orb_enabled': True,
         'retain_temp_audio': False,
     }
@@ -137,8 +139,13 @@ class VoiceConfigStore:
                 self._data['sample_rate'] = int(patch['sample_rate'])
             if patch.get('stt_model') in ('tiny', 'base', 'small'):
                 self._data['stt_model'] = patch['stt_model']
+            if isinstance(patch.get('command_pause_s'), (int, float)):
+                self._data['command_pause_s'] = max(.4, min(2., float(patch['command_pause_s'])))
             if patch.get('stt_language') in ('auto', 'en', 'ta'):
                 self._data['stt_language'] = patch['stt_language']
+            if isinstance(patch.get('stt_names'), str):
+                names = [' '.join(n.split()) for n in patch['stt_names'][:300].split(',')]
+                self._data['stt_names'] = ', '.join(dict.fromkeys(n for n in names if 0 < len(n) <= 60))[:300]
             if isinstance(patch.get('tts_voice_id'), str):
                 self._data['tts_voice_id'] = patch['tts_voice_id'][:240]
             if isinstance(patch.get('tts_rate'), (int, float)):

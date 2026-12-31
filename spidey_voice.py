@@ -1,7 +1,7 @@
 """Standalone Windows Desktop Voice Agent launcher for SPIDEY AI.
 
 Runs independently of the browser UI, listens locally for 'Hey Spidey',
-routes spoken commands through SpideyBrain (Gemini Cloud or Local Ollama),
+routes spoken commands through SpideyBrain using the saved provider or Auto,
 and speaks responses back through Windows speakers.
 """
 
@@ -78,6 +78,7 @@ def main() -> int:
             return 0
 
     orb = FloatingOrbUI(
+        audio_sources=(agent.mic, agent.tts),
         on_listen=lambda: threading.Thread(target=agent.run_single_turn, daemon=True).start(),
         on_interrupt=agent.interrupt,
         on_toggle_mute=lambda: bool(agent.apply_config({'muted': not agent.mic.is_muted()}).get('muted')),

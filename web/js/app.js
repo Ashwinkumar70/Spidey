@@ -7,7 +7,7 @@
   const defaultPrefs = {
     assistantName: 'SPIDEY',
     userName: 'Ashwin',
-    micLang: 'en-IN',
+    micLang: 'local',
     replyLang: 'en',
     detail: 'brief',
     responseMode: 'fast',
@@ -130,6 +130,7 @@
   }
 
   function createConversation(initialTitle = 'New Conversation') {
+    live?.end();
     const conv = {
       id: 'conv_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
       title: initialTitle,
@@ -145,6 +146,7 @@
   }
 
   function switchView(viewName) {
+    if (viewName !== 'chat') live?.end();
     document.querySelectorAll('.nav-item[data-view]').forEach((b) => {
       b.classList.toggle('active', b.dataset.view === viewName);
     });
@@ -214,6 +216,7 @@
       titleBtn.className = 'conv-title';
       titleBtn.textContent = conv.title;
       titleBtn.onclick = () => {
+        live?.end();
         activeConvId = conv.id;
         renderActiveConversation();
         switchView('chat');
@@ -227,6 +230,7 @@
       delBtn.textContent = '✕';
       delBtn.onclick = (e) => {
         e.stopPropagation();
+        live?.end();
         conversations = conversations.filter((c) => c.id !== conv.id);
         if (activeConvId === conv.id) activeConvId = conversations[0]?.id || null;
         saveJson(CONVS_KEY, conversations);
@@ -321,7 +325,7 @@
         okBtn.onclick = async () => {
           okBtn.disabled = true;
           cancelBtn.disabled = true;
-          if (pc.action_name === 'planned_task') {
+          if (['planned_task', 'navigate_ui'].includes(pc.action_name)) {
             cancelBtn.disabled = false;
             cancelBtn.textContent = 'Stop plan';
             cancelBtn.onclick = () => {
@@ -552,8 +556,83 @@
 
   // Speech Recognition
   const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  let localMic = null;
+  async function dictateLocally() {
+    const session = activeConvId;
+    let stream, context, timer, node;
+    const chunks = [];
+    let voiced = 0, quiet = 0, finish;
+    const done = new Promise(resolve => { finish = resolve; });
+    const job = {cancelled: false, stop: () => finish()};
+    localMic = job;
+    const cancel = () => { job.cancelled = true; finish(); };
+    const escape = e => { if (e.key === 'Escape') cancel(); };
+    const hidden = () => { if (document.hidden) cancel(); };
+    const release = () => {
+      clearTimeout(timer);
+      if (node) node.port.onmessage = null;
+      stream?.getTracks().forEach(track => track.stop());
+      if (context && context.state !== 'closed') context.close().catch(() => {});
+      context = null;
+      isListening = false;
+      micBtn.classList.remove('listening');
+      mainCore.setAudioLevel(0);
+    };
+    window.addEventListener('pagehide', cancel);
+    document.addEventListener('visibilitychange', hidden);
+    window.addEventListener('keydown', escape);
+    try {
+      stopSpeaking();
+      setCoreState('LISTENING', 'Waiting for microphone…');
+      context = new AudioContext({sampleRate: 16000});
+      await context.audioWorklet.addModule('/mic.js');
+      if (job.cancelled) return;
+      stream = await navigator.mediaDevices.getUserMedia({audio: {channelCount: 1}});
+      if (job.cancelled) return;
+      await context.resume();
+      node = new AudioWorkletNode(context, 'spidey-capture');
+      node.port.onmessage = ({data}) => {
+        chunks.push(data);
+        const level = Math.sqrt(data.reduce((sum, v) => sum + v*v, 0) / data.length) / 32768;
+        mainCore.setAudioLevel(Math.min(1, level * 12));
+        if (level > 0.008) { voiced++; quiet = 0; } else quiet++;
+        if ((voiced >= 2 && quiet >= 11) || chunks.length >= 200) finish();
+      };
+      context.createMediaStreamSource(stream).connect(node).connect(context.destination);
+      timer = setTimeout(finish, 20000);
+      isListening = true;
+      micBtn.classList.add('listening');
+      setCoreState('LISTENING', 'Listening locally · click to finish · Esc to cancel');
+      await done;
+      release();
+      if (job.cancelled || session !== activeConvId) return;
+      if (!chunks.length || !voiced) throw new Error('No speech detected. Try again.');
+      setCoreState('THINKING', 'Transcribing locally…');
+      const res = await fetch('/voice/transcribe', {method:'POST',
+        headers:{'Content-Type':'application/octet-stream'}, body:new Blob(chunks.slice(0, 200))});
+      if (!res.ok) throw new Error(res.status === 429 ? 'Another transcription is running.' : 'Local dictation failed.');
+      const result = await res.json();
+      if (job.cancelled || session !== activeConvId) return;
+      if (!result.ok) throw new Error('No transcript. Check the voice model and try again.');
+      qInput.value = [qInput.value.trimEnd(), result.text].filter(Boolean).join(' ');
+      autoResizeInput();
+      qInput.focus();
+    } catch (error) {
+      if (!job.cancelled) setCoreState('ERROR', error.name === 'NotAllowedError'
+        ? 'Allow microphone access to dictate.' : error.message);
+    } finally {
+      release();
+      window.removeEventListener('pagehide', cancel);
+      document.removeEventListener('visibilitychange', hidden);
+      window.removeEventListener('keydown', escape);
+      localMic = null;
+      if (!activeAbort && !coreStateText.classList.contains('error')) setCoreState('IDLE');
+    }
+  }
 
   function startDictation() {
+    if (localMic) return localMic.stop();
+    if (prefs.micLang === 'local') return dictateLocally();
     if (!SpeechRec) {
       setCoreState('ERROR', 'Voice dictation is unavailable in this browser. Try Chrome or type instead.');
       return;
@@ -600,10 +679,25 @@
 
   micBtn.onclick = startDictation;
 
+  const live = window.createLiveVoice({
+    prepare() {
+      if (localMic || isListening || activeAbort || attachedFile) return false;
+      stopSpeaking();
+      if (!getActiveConv()) createConversation();
+      switchView('chat');
+      return true;
+    },
+    state: setCoreState,
+    send: (text, turn) => sendMessage(text, turn),
+    interrupt() { activeAbort?.abort(); stopSpeaking(); },
+    rate: () => Number(prefs.speechRate) || 1,
+  });
+
   // Send / Ask Backend
-  async function sendMessage(overrideText = null) {
+  async function sendMessage(overrideText = null, turn = null) {
+    if (!turn && live.active) live.end();
     const rawText = (overrideText !== null ? overrideText : qInput.value).trim();
-    if (!rawText || activeAbort) return;
+    if (!rawText || activeAbort || localMic) return;
 
     const hasAttachment = Boolean(attachedFile && overrideText === null);
     const text = hasAttachment
@@ -671,8 +765,9 @@
         body: JSON.stringify({
           q: text, task_id, session: conv.id,
           lang: prefs.replyLang,
-          detail: prefs.responseMode === 'deep' || prefs.detail === 'detailed',
-          mode: prefs.responseMode,
+          detail: !turn && (prefs.responseMode === 'deep' || prefs.detail === 'detailed'),
+          mode: turn ? 'fast' : prefs.responseMode,
+          spoken: Boolean(turn),
           web_search: hasAttachment || prefs.webSearch === false ? false : null,
           tools: !hasAttachment && prefs.toolsEnabled !== false,
           has_attachment: hasAttachment,
@@ -718,6 +813,7 @@
           const { value, done } = await reader.read();
           if (done) break;
           accumulated += decoder.decode(value, { stream: true });
+          if (turn && usedProvider !== 'WindowsAgent') turn.feed(accumulated);
           if (accumulated && !rafPending) {
             rafPending = true;
             requestAnimationFrame(flushStreamDom);
@@ -731,7 +827,8 @@
         loadingMsg.loading = false;
         loadingMsg.text = await res.text();
       }
-      setCoreState('IDLE');
+      if (turn) turn.feed(loadingMsg.text, true);
+      else setCoreState('IDLE');
     } catch (err) {
       loadingMsg.loading = false;
       if (err.name === 'AbortError') {
@@ -751,7 +848,7 @@
       if (assistantBubble) populateMessageBubble(assistantBubble, loadingMsg, true);
       if (!userScrolledUp) chatFeed.scrollTop = chatFeed.scrollHeight;
 
-      if (prefs.readAloud && loadingMsg.text && loadingMsg.text !== 'Response stopped.'
+      if (!turn && !controller.signal.aborted && prefs.readAloud && loadingMsg.text && loadingMsg.text !== 'Response stopped.'
           && !loadingMsg.text.startsWith('[[SPIDEY_CONFIRM:')) {
         speakText(loadingMsg.text, loadingMsg.lang);
       }
@@ -770,7 +867,7 @@
     sendMessage(lastUser.text);
   }
 
-  stopGenBtn.onclick = () => { if (activeAbort) activeAbort.abort(); };
+  stopGenBtn.onclick = () => { if (live.active) live.interrupt(); else activeAbort?.abort(); };
   sendBtn.onclick = () => sendMessage();
 
   function autoResizeInput() {
@@ -875,6 +972,7 @@
   // Settings Modal
   const settingsModal = el('settings-modal');
   function openSettings() {
+    live.end();
     el('set-assistant-name').value = prefs.assistantName;
     el('set-user-name').value = prefs.userName;
     el('set-mic-lang').value = prefs.micLang;
@@ -962,6 +1060,7 @@
     if (el('voice-thresh-val')) el('voice-thresh-val').textContent = Number(cfg.wake_threshold ?? 0.72).toFixed(2);
     if (el('voice-stt-model')) el('voice-stt-model').value = cfg.stt_model || 'tiny';
     if (el('voice-lang')) el('voice-lang').value = cfg.stt_language || 'auto';
+    if (el('voice-names') && document.activeElement !== el('voice-names')) el('voice-names').value = cfg.stt_names || '';
     if (el('voice-tts-rate')) el('voice-tts-rate').value = String(cfg.tts_rate ?? 175);
     if (el('voice-rate-val')) el('voice-rate-val').textContent = `${cfg.tts_rate ?? 175} wpm`;
 
@@ -1243,6 +1342,7 @@
   });
   el('voice-stt-model')?.addEventListener('change', (e) => saveVoiceConfig({ stt_model: e.target.value }));
   el('voice-lang')?.addEventListener('change', (e) => saveVoiceConfig({ stt_language: e.target.value }));
+  el('voice-names')?.addEventListener('change', (e) => saveVoiceConfig({ stt_names: e.target.value }));
   el('voice-tts-select')?.addEventListener('change', (e) => saveVoiceConfig({ tts_voice_id: e.target.value }));
   el('voice-tts-rate')?.addEventListener('input', (e) => {
     const rate = Number(e.target.value);
@@ -1347,23 +1447,16 @@
     }
   });
 
-  // Top-Right Provider Switches: LOCAL & GEMINI CLOUD
   function updateProviderButtons(providerId) {
-    const isLocal = providerId === 'ollama';
-    const isGemini = providerId === 'gemini';
-    const btnLocal = el('btn-provider-local');
-    const btnGemini = el('btn-provider-gemini');
-    if (btnLocal) {
-      btnLocal.classList.toggle('active', isLocal);
-      btnLocal.setAttribute('aria-pressed', String(isLocal));
-    }
-    if (btnGemini) {
-      btnGemini.classList.toggle('active', isGemini);
-      btnGemini.setAttribute('aria-pressed', String(isGemini));
-    }
+    document.querySelectorAll('.provider-switch-btn[data-provider]').forEach(button => {
+      const selected = button.dataset.provider === providerId;
+      button.classList.toggle('active', selected);
+      button.setAttribute('aria-pressed', String(selected));
+    });
   }
 
   async function switchTopProvider(targetProvider) {
+    live.end();
     if (activeAbort) activeAbort.abort();
     updateProviderButtons(targetProvider);
     try {
@@ -1387,6 +1480,20 @@
   el('btn-provider-local')?.addEventListener('click', () => switchTopProvider('ollama'));
   el('btn-provider-gemini')?.addEventListener('click', () => switchTopProvider('gemini'));
 
+  for (const provider of ['auto', 'nvidia']) {
+    el('btn-provider-' + provider).onclick = () => switchTopProvider(provider);
+  }
+  el('test-nvidia').onclick = async () => {
+    const status = el('nvidia-status');
+    status.textContent = 'Testing NVIDIA…';
+    try {
+      const response = await fetch('/test_connection', {method:'POST',
+        headers:{'Content-Type':'application/json'}, body:JSON.stringify({provider:'nvidia'})});
+      const result = await response.json();
+      status.textContent = result.ok ? 'NVIDIA connected' : result.error || 'NVIDIA unavailable';
+    } catch { status.textContent = 'Connection test failed'; }
+  };
+
   function applyStatusToHeader(data) {
     const pill = el('connection-pill');
     const badge = el('model-badge');
@@ -1395,8 +1502,16 @@
     const sideText = el('sidebar-conn-text');
 
     updateProviderButtons(data.provider_id);
-    if (badge) badge.textContent = data.model || data.provider;
-    if (sideModel) sideModel.textContent = data.model || data.provider;
+    const routeName = id => ({gemini: 'Gemini', nvidia: 'Nemotron', ollama: 'Ollama'})[id] || id;
+    const routes = data.auto_routes;
+    if (data.provider_id === 'auto' && routes?.everyday && routes?.complex) {
+      el('btn-provider-auto').title = 'Chat and voice: ' + routes.everyday.map(routeName).join(' -> ')
+        + '\nComplex tasks: ' + routes.complex.map(routeName).join(' -> ');
+    }
+    const label = data.provider_id === 'auto' ? 'Auto · ' + (routeName(routes?.everyday?.[0]) || data.model)
+      : data.provider_id === 'nvidia' ? (data.connected ? 'Nemotron' : 'NVIDIA key missing') : data.model || data.provider;
+    if (badge) badge.textContent = label;
+    if (sideModel) sideModel.textContent = label;
 
     const connection = el('connection-text');
     if (connection) connection.textContent = data.connected ? 'Connected' : (data.status_label || 'Offline');

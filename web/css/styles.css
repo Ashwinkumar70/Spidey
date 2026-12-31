@@ -679,6 +679,7 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .mic-btn.listening { color: #fff; background: var(--primary-red); animation: micPulse 1.3s infinite; }
 
 .composer-input {
+  min-width: 0;
   flex: 1;
   border: none;
   background: transparent;
@@ -897,3 +898,19 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
 }
+
+/* Live conversation */
+.voice-session:not([hidden]) {display:flex;align-items:center;gap:8px;padding:8px 12px;flex-wrap:wrap;font-size:13px}
+#live-status {flex:1;min-width:125px}
+.voice-session button {font:inherit;color:inherit;cursor:pointer;background:transparent;border:1px solid currentColor;border-radius:10px;padding:6px 10px}
+#live-end, #live-start[aria-pressed="true"] {color:#ed3755}
+.voice-session:not([hidden]) + .composer-box .stop-gen-btn {display:none}
+@media (max-width:480px) {
+  .composer-box {gap:4px;padding-inline:6px}
+  .composer-icon-btn {width:34px}
+  .voice-session:not([hidden]) {padding-inline:4px}
+}
+
+.provider-switch-btn.active[data-provider="nvidia"] {background:#406314;color:white}
+.provider-switch-btn.active[data-provider="auto"] {background:#303d62;color:white}
+.provider-switcher {flex-wrap:wrap}

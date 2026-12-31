@@ -9,9 +9,20 @@ import uuid
 
 from .task_planner import TaskPlanner, youtube_intent, MUSIC
 from .personalization import contains_secret
+from .spoken_requests import repair, apple_intent, playlist_name, APPLE_QUESTION, SONG_QUESTION
 from windows_agent.models import ActionResult
 
 YOUTUBE_QUESTION = 'What should I search for on YouTube?'
+MUSIC_NOTICE = 'Automatic YouTube song playback is unavailable. You can select the result in Chrome.'
+LOCAL_PLAY = re.compile(
+    r'^(?:(?:can|could|would) you )?(?:please )?play '
+    r'(?:(?:my|the) (?:local )?copy(?: of (.+?))?|(.+?) (?:locally|from (?:my )?(?:computer|library|music library|local files)))'
+    r'[.!?]*$', re.I)
+RESULT_FOLLOWUP = re.compile(
+    r'(?:(?:can|could|would) you )?(?:please )?(?:play|open|watch|click(?: on)?) '
+    r'(?:(?:it|that|this)(?: one)?|(?:the )?(?:first|top|1st) '
+    r'(?:one|result|video(?: song)?|song|match)|(?:that|this) (?:video|song))'
+    r'(?: and play(?: it)?)?(?: on youtube)?(?: please)?[.!?]*', re.I)
 
 
 class TaskJournal:
@@ -67,15 +78,30 @@ class Orchestrator:
             if len(self.context) > 64:
                 self.context.pop(min(self.context, key=lambda k:self.context[k][0]))
 
-    def _plan(self, text, source, key):
+    def _plan(self, text, source, key, pending):
         with self.lock:
             ts, prev = self.context.get(key, (0, {}))
         if time.monotonic() - ts > 150:
             prev = {}
-        q = text.strip()
+        q = repair(text)
         if re.fullmatch(r'(?:cancel|never mind|nevermind|stop)[.!]?', q, re.I):
             self._remember(key)
             return None, 'Cancelled.'
+        apple = apple_intent(q)
+        if prev.get('apple') and apple is None:
+            self._remember(key)
+            if not re.match(r'^(?:open|launch|check|search|what|how|why|delete|run|close|start)\b', q, re.I) and not youtube_intent(q):
+                apple = ('playlist', playlist_name(re.sub(r'^play ', '', q, flags=re.I)))
+        if apple:
+            self._remember(key)
+            kind, title = apple
+            params = {'application': 'Apple Music'}
+            if kind == 'playlist':
+                if not title or len(title) > 100 or contains_secret(title):
+                    self._remember(key, apple=True)
+                    return None, APPLE_QUESTION
+                params['playlist'] = title
+            return self.local._build('installed_launch', params, source)
         if re.fullmatch(r'(?:show |list )?(?:recent tasks|task history)[.?]?', q, re.I):
             return self.local._build('task_history', {}, source)
         if re.fullmatch(r'(?:run |check |show )?(?:spidey |project )?(?:test suite|tests|git status|project status)[.?]?', q, re.I):
@@ -85,23 +111,40 @@ class Orchestrator:
                         r'you\s*tube(?: (?:in|using) (?:google )?chrome)?[.!?]*', q, re.I):
             self._remember(key)
             return self.local._build('youtube_home', {}, source)
+        local_play = LOCAL_PLAY.fullmatch(q)
+        if local_play:
+            title = local_play[1] or local_play[2] or 'it'
+            if title.lower() in ('it', 'that', 'this', 'the song'):
+                title = prev.get('last', '')
+                title = re.sub(r'\s+(?:video song|official video|song|music video)$', '', title, flags=re.I)
+                title = re.sub(r'^the\s+', '', title, flags=re.I)
+            if not title or contains_secret(title):
+                return None, 'Tell me the local filename, for example “play my copy of Evening Walk”.'
+            return self.local._build('local_media', {'title': title.strip(' "“”')}, source)
         yt = youtube_intent(q)
         if prev.get('awaiting') and yt is None:
             self._remember(key)
             if not re.match(r'^(?:open|delete|move|run|close|start|check|launch|inspect|what|how|why)\b', q, re.I):
                 yt = (re.sub(r'^(?:play|search for|find) ', '', q, flags=re.I).strip(' ".'), prev['play'], prev['music'])
-        if prev.get('last') and re.fullmatch(r'(?:play (?:it|that|the first one)|open (?:it|the first result))[.!?]?', q, re.I):
-            yt = (prev['last'], True, prev.get('music',False))
+        if RESULT_FOLLOWUP.fullmatch(q):
+            if not prev.get('last'):
+                if re.search(r'\b(first|top|1st|song|video|youtube)\b', q, re.I):
+                    return None, 'I don’t have a recent YouTube result in this conversation. What should I search for?'
+            elif prev.get('music') or MUSIC.search(q):
+                title = prev.get('first_title')
+                return None, (f'The first matching result was “{title}”. ' if title else '') + MUSIC_NOTICE
+            else:
+                yt = (prev['last'], True, False)
         if yt:
             query, play, music = yt
             if not query:
                 self._remember(key, awaiting=True, play=play, music=music)
-                return None, YOUTUBE_QUESTION
+                return None, SONG_QUESTION if music and source == 'voice' else YOUTUBE_QUESTION
             if contains_secret(query):
                 return None, 'Please remove private credentials from the search.'
             music = bool(music or MUSIC.search(query))
-            self._remember(key, last=query, music=music)
-            first = bool(re.search(r'\b(?:first|top) (?:one|result|video)\b', q, re.I))
+            pending.update(last=query, music=music)
+            first = bool(re.search(r'\b(?:first|top|1st) (?:one|result|video|match)\b', q, re.I))
             return self.local._build('youtube_task', {'query':query, 'play':play and not music, 'first':first}, source)
         if re.match(r'^(?:agent[: ,]|plan (?:and (?:do|execute) |this)|help me (?:set up|prepare|organize|open)|get (?:my|the) .* ready)', q, re.I):
             return self.planner.propose(q, source)
@@ -144,7 +187,8 @@ class Orchestrator:
             job['stage'] = message
 
         try:
-            req, error = self._plan(text, source, key)
+            pending = {}
+            req, error = self._plan(text, source, key, pending)
             if not req:
                 return None, error, None
             if stopped():
@@ -157,6 +201,11 @@ class Orchestrator:
             else:
                 with self.executor.task_scope(stopped, progress):
                     result = self.executor.execute_request(req, active_provider_id=provider)
+            if pending and result.ok:
+                pending['first_title'] = result.data.get('first_title')
+                self._remember(key, **pending)
+                if pending['music']:
+                    result.message += ' ' + MUSIC_NOTICE
             self.journal.record(source, req.action_name, result.status, round(1000*(time.monotonic()-start)))
             return req, error, result
         finally:

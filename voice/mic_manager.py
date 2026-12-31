@@ -24,9 +24,12 @@ class MicrophoneManager:
         self.device = device
         self._stream_lock = threading.Lock()
         self._muted = False
+        self.level = (0.0, 0.0)
 
     def set_muted(self, muted: bool) -> None:
         self._muted = bool(muted)
+        if muted:
+            self.level = (0.0, 0.0)
 
     def is_muted(self) -> bool:
         return self._muted
@@ -98,6 +101,7 @@ class MicrophoneManager:
                         mono = np.asarray(chunk[:, 0], dtype=np.float32)
                         frames.append(mono.copy())
                         rms = float(np.sqrt(np.mean(mono * mono))) if mono.size else 0.0
+                        self.level = (time.monotonic(), rms)
                         if rms >= rms_threshold:
                             speech_started = True
                             last_voice_ts = now

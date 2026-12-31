@@ -6,8 +6,10 @@ import time
 from typing import Any, Dict, Optional
 
 from . import config_store
+from .model_scores import rank, read_scores
 from .config_store import load_config, save_config
 from .gemini_provider import GeminiProvider
+from .nvidia_provider import NvidiaProvider
 from .ollama_provider import OllamaProvider
 from .openai_provider import OpenAIProvider
 
@@ -39,12 +41,15 @@ class ProviderManager:
         enable_ollama_fallback: Optional[bool] = None,
         config_path: Optional[Path] = None,
         persist: bool = True,
+        nvidia: Optional[NvidiaProvider] = None,
     ):
+        self.nvidia = nvidia or NvidiaProvider()
         self._ollama = ollama
         self.openai = openai or OpenAIProvider()
         self.gemini = gemini or GeminiProvider()
         self.persist = persist
         self.config_path = config_path
+        self.score_path = Path(config_path or config_store.DEFAULT_CONFIG_PATH).with_name('spidey_scores.json')
 
         cfg = load_config(config_path) if persist else {
             'mode': 'cloud',
@@ -55,14 +60,14 @@ class ProviderManager:
         }
 
         self.mode: str = cfg['mode']
-        if preferred_provider in ('openai', 'gemini', 'ollama'):
+        if preferred_provider in ('openai', 'gemini', 'ollama', 'nvidia', 'auto'):
             self.preferred_provider = preferred_provider
-        elif config_path is not None and Path(config_path).is_file():
-            self.preferred_provider = cfg['provider']
-        elif self.persist and self.config_path is None and config_store.DEFAULT_CONFIG_PATH.is_file():
+        elif self.persist and Path(config_path or config_store.DEFAULT_CONFIG_PATH).is_file():
             self.preferred_provider = cfg['provider']
         elif self.gemini.is_configured():
             self.preferred_provider = 'gemini'
+        elif self.nvidia.is_configured():
+            self.preferred_provider = 'nvidia'
         elif self.openai.is_configured():
             self.preferred_provider = 'openai'
         else:
@@ -123,7 +128,24 @@ class ProviderManager:
             'fallback_provider': self.fallback_provider,
         }, path=self.config_path)
 
+    def candidates(self, complex_task=False):
+        # Manual local mode never sends prompts to another provider.
+        primary = self.preferred_provider or 'openai'
+        if primary == 'auto':
+            order = ('nvidia','gemini') if complex_task else ('gemini','nvidia')
+            options = [pid for pid in order if getattr(self, pid).is_configured()] + ['ollama']
+            scores = read_scores(self.score_path) if self.persist else {}
+            models = {pid: self._active_model_for(pid) for pid in options}
+            return rank(options, models, scores, complex_task)
+        ids = [primary]
+        if (primary != 'ollama' and self.enable_ollama_fallback
+                and self.fallback_provider != primary):
+            ids.append(self.fallback_provider)
+        return ids
+
     def _active_model_for(self, pid: str) -> str:
+        if pid == 'auto':
+            return self._active_model_for(self.candidates()[0])
         custom = self.models.get(pid)
         if custom:
             return custom
@@ -131,6 +153,8 @@ class ProviderManager:
             return self.openai.default_model
         if pid == 'gemini':
             return self.gemini.default_model
+        if pid == 'nvidia':
+            return self.nvidia.default_model
         return self.ollama.default_model
 
     def get_status(self, force_refresh: bool = False, skip_ollama_if_openai: bool = False) -> Dict[str, object]:
@@ -145,7 +169,21 @@ class ProviderManager:
             local_models = ol.get('models', [])
             ollama_connected = bool(ol.get('connected'))
 
-        if pid == 'gemini':
+        if pid == 'auto':
+            model = self._active_model_for(pid)
+            if not (gemini_ready or self.nvidia.is_configured()):
+                ol = self._get_ollama_health()
+                ollama_connected = bool(ol.get('connected') and ol.get('has_model'))
+                local_models = ol.get('models', [])
+            connected = gemini_ready or self.nvidia.is_configured() or ollama_connected
+            provider_name = 'Auto'
+            label = 'Auto - ' + ' / '.join(self.candidates())
+        elif pid == 'nvidia':
+            model = self._active_model_for(pid)
+            connected = self.nvidia.is_configured()
+            label = 'NVIDIA - Key configured' if connected else 'NVIDIA - Set NVIDIA_API_KEY in .env'
+            provider_name = 'NVIDIA'
+        elif pid == 'gemini':
             model = self._active_model_for('gemini')
             label = 'Gemini Cloud — Connected' if gemini_ready else 'Gemini Cloud — Connection error'
             connected = gemini_ready
@@ -169,7 +207,7 @@ class ProviderManager:
             label = 'OpenAI Cloud — Connected' if openai_ready else 'OpenAI Cloud — Connection error'
             provider_name = 'OpenAI'
 
-        available = []
+        available = ['NVIDIA'] if self.nvidia.is_configured() else []
         if openai_ready:
             available.append('OpenAI')
         if gemini_ready:
@@ -185,8 +223,9 @@ class ProviderManager:
             'provider_id': pid,
             'model': model,
             'status_label': label,
+            'auto_routes': {'everyday': self.candidates(), 'complex': self.candidates(True)} if pid == 'auto' else {},
             'preferred_provider': pid,
-            'auto_fallback': self.enable_ollama_fallback,
+            'auto_fallback': pid == 'auto' or self.enable_ollama_fallback,
             'ollama_fallback_enabled': self.enable_ollama_fallback,
             'fallback_provider': self.fallback_provider,
             'available_providers': available,
@@ -194,6 +233,7 @@ class ProviderManager:
             'configured': {
                 'openai': openai_ready,
                 'gemini': gemini_ready,
+                'nvidia': self.nvidia.is_configured(),
                 'ollama': ollama_connected,
             },
             'masked_keys': {
@@ -203,6 +243,7 @@ class ProviderManager:
             'models': {
                 'openai': self._active_model_for('openai'),
                 'gemini': self._active_model_for('gemini'),
+                'nvidia': self._active_model_for('nvidia'),
                 'ollama': self._active_model_for('ollama'),
             },
             'last_tests': self.last_tests,
@@ -218,27 +259,31 @@ class ProviderManager:
     ) -> Dict[str, object]:
         if mode in ('cloud', 'local'):
             self.mode = mode
-        if provider in ('openai', 'gemini', 'ollama'):
+        if provider in ('openai', 'gemini', 'ollama', 'nvidia', 'auto'):
             self.preferred_provider = provider
             self.mode = 'local' if provider == 'ollama' else 'cloud'
-        if model is not None:
+        if model is not None and self.preferred_provider != 'auto':
             pid = self.preferred_provider or 'openai'
             self.models[pid] = model.strip() or None
             self.selected_model = self.models[pid]
         if isinstance(auto_fallback, bool):
             self.enable_ollama_fallback = auto_fallback
-        if fallback_provider in ('openai', 'gemini', 'ollama'):
+        if fallback_provider in ('openai', 'gemini', 'ollama', 'nvidia'):
             self.fallback_provider = fallback_provider
         self._save()
         return self.get_status(force_refresh=(self.preferred_provider == 'ollama'))
 
     def test_provider(self, provider_id: Optional[str] = None, model: Optional[str] = None) -> Dict[str, Any]:
         pid = provider_id or self.preferred_provider or 'openai'
+        if pid == 'auto':
+            pid = self.candidates()[0]
         target_model = model or self._active_model_for(pid)
         if pid == 'openai':
             res = self.openai.test_connection(target_model)
         elif pid == 'gemini':
             res = self.gemini.test_connection(target_model)
+        elif pid == 'nvidia':
+            res = self.nvidia.test_connection(target_model)
         elif pid == 'ollama':
             res = self.ollama.test_connection(target_model)
         else:

@@ -14,6 +14,7 @@ import numpy as np
 
 from ai.brain import SpideyBrain
 from ai.orchestrator import Orchestrator, YOUTUBE_QUESTION
+from ai.spoken_requests import APPLE_QUESTION, SONG_QUESTION
 from windows_agent.action_planner import ActionPlanner
 from windows_agent.executor import ActionExecutor, SETTINGS_PATH
 from .config import VoiceConfigStore
@@ -21,7 +22,7 @@ from .mic_manager import MicrophoneError, MicrophoneManager, SAMPLE_RATE, sd
 from .stt_engine import FasterWhisperSTT, STTEngine
 from .tts_engine import LocalTTSEngine
 from .startup import listener_event, win32event
-from .wake_word import HeySpideyWakeDetector, HybridWakeWordDetector
+from .wake_word import HeySpideyWakeDetector, HybridWakeWordDetector, wake_command
 
 VOICE_STATES = (
     'SLEEPING',
@@ -63,6 +64,8 @@ class VoiceAgentStateMachine:
         )
         self.mic.set_muted(bool(cfg.get('muted', False)))
         self.stt = stt or FasterWhisperSTT(model_size=str(cfg.get('stt_model', 'tiny')))
+        if isinstance(self.stt, FasterWhisperSTT):
+            self.stt.names = cfg.get('stt_names', '')
         self.tts = tts or LocalTTSEngine(
             rate=int(cfg.get('tts_rate', 175)),
             volume=float(cfg.get('tts_volume', 1.0)),
@@ -79,11 +82,13 @@ class VoiceAgentStateMachine:
             fallback_enabled=bool(cfg.get('wake_fallback_enabled', True)),
             language=str(cfg.get('stt_language', 'auto')),
             transcribe_fn=getattr(self.stt, 'quick_wake_transcribe', None),
+            silence_s=float(cfg.get('silence_duration_s', .75)),
         )
         self.history_path = Path(history_path) if history_path else DEFAULT_VOICE_HISTORY_PATH
         self.on_state_change = on_state_change
         self.action_planner = action_planner or ActionPlanner()
-        self.action_executor = action_executor or ActionExecutor(settings_path=SETTINGS_PATH, gemini_provider=self.brain.manager.gemini)
+        self.action_executor = action_executor or ActionExecutor(settings_path=SETTINGS_PATH, gemini_provider=self.brain.manager.gemini,
+                                                                nvidia_provider=getattr(self.brain.manager, 'nvidia', None))
         journal = None if history_path else Path(__file__).resolve().parents[1] / 'ai/tasks.sqlite3'
         self.orchestrator = Orchestrator(self.brain, self.action_planner, self.action_executor, journal)
 
@@ -136,11 +141,14 @@ class VoiceAgentStateMachine:
                 cooldown_s=float(cfg.get('wake_cooldown_s', 2.5)),
                 fallback_enabled=bool(cfg.get('wake_fallback_enabled', True)),
                 language=str(cfg.get('stt_language', 'auto')),
+                silence_s=float(cfg.get('silence_duration_s', .75)),
             )
         else:
             self.wake_detector.set_threshold(float(cfg.get('wake_threshold', 0.72)))
         if hasattr(self.stt, 'set_model_size'):
             self.stt.set_model_size(str(cfg.get('stt_model', 'tiny')))
+        if isinstance(self.stt, FasterWhisperSTT):
+            self.stt.names = cfg.get('stt_names', '')
         self.tts.configure(
             rate=int(cfg.get('tts_rate', 175)),
             volume=float(cfg.get('tts_volume', 1.0)),
@@ -216,8 +224,12 @@ class VoiceAgentStateMachine:
             lang_pref = str(cfg.get('stt_language', 'auto'))
             res = self.stt.transcribe(audio, language=lang_pref)
             if not res.ok or not res.text.strip():
+                retry = speak_response and not self._cancel_event.is_set() and not self.mic.is_muted()
+                if retry:
+                    self._set_state('SPEAKING')
+                    self.tts.speak_blocking("I missed that. Could you say it again?")
                 self._set_state('SLEEPING')
-                return {'ok': False, 'error': res.error or 'Empty transcription.'}
+                return {'ok': False, 'follow_up': retry, 'error': res.error or 'Empty transcription.'}
 
             transcript = res.text.strip()
             self._last_transcript = transcript
@@ -249,7 +261,7 @@ class VoiceAgentStateMachine:
             self._set_state('LISTENING')
             audio = self.mic.capture_utterance(
                 timeout_s=float(cfg.get('listen_timeout_s', 10.0)),
-                silence_s=float(cfg.get('silence_duration_s', 1.3)),
+                silence_s=float(cfg.get('command_pause_s', 1.1)),
                 is_cancelled=self._cancel_event.is_set,
             )
             if audio.size == 0:
@@ -348,7 +360,7 @@ class VoiceAgentStateMachine:
         self._append_history(transcript, reply, provider, model)
         output = {'ok': not error and not self._cancel_event.is_set(), 'transcript': transcript,
                   'reply': reply, 'provider': provider, 'model': model}
-        if error == YOUTUBE_QUESTION:
+        if error in (YOUTUBE_QUESTION, APPLE_QUESTION, SONG_QUESTION):
             output.update(ok=True, follow_up=True)
         if result:
             output.update(ok=result.ok and result.status == 'completed', action_result=result.to_dict())
@@ -358,6 +370,8 @@ class VoiceAgentStateMachine:
         if self._loop_thread and self._loop_thread.is_alive():
             return
         self._stop_event.clear()
+        if isinstance(self.stt, FasterWhisperSTT):
+            threading.Thread(target=self.stt.warm_up, daemon=True).start()
         if isinstance(self.tts, LocalTTSEngine):
             from .neural import warm_up
             threading.Thread(target=warm_up, args=(self.tts.voice_id,), daemon=True).start()
@@ -385,6 +399,7 @@ class VoiceAgentStateMachine:
             wake_txt = ''
             detected = False
             try:
+                self.wake_detector.reset()
                 with sd.InputStream(
                     samplerate=SAMPLE_RATE,
                     channels=1,
@@ -399,19 +414,26 @@ class VoiceAgentStateMachine:
                         cfg = self.config_store.get()
                         if not cfg.get('enabled', True) or self.mic.is_muted():
                             break
-                        chunk, _ = stream.read(block_samples)
+                        chunk, overflow = stream.read(block_samples)
+                        if overflow:
+                            self.wake_detector.reset()
+                            continue
                         if ready is not None:
                             win32event.SetEvent(ready)
                         mono = np.asarray(chunk[:, 0], dtype=np.float32)
+                        self.mic.level = (time.monotonic(), float(np.sqrt(np.mean(mono * mono))))
                         detected, _score, txt = self.wake_detector.feed_frame(mono)
                         if detected:
+                            if self._refresh_config() or self.mic.is_muted() or self.state != 'SLEEPING':
+                                detected = False
+                                break
                             wake_txt = txt
                             break
                 if ready is not None:
                     win32event.ResetEvent(ready)
                 if detected and not self._stop_event.is_set() and cfg.get('enabled', True) and not self.mic.is_muted():
-                    tail_cmd = re.sub(r'^\s*(?:hey|here|hi|ok|a)[,\s]+spid(?:ey|y|er)\s*[,.:!?\s]*', '', wake_txt or '', flags=re.I).strip()
-                    if len(tail_cmd.split()) >= 2:
+                    tail_cmd = wake_command(wake_txt or '')
+                    if tail_cmd:
                         turn = self._handle_text_command(tail_cmd, speak_response=True)
                     else:
                         self._set_state('WAKE_DETECTED')

@@ -1,6 +1,5 @@
 """Windows Task Scheduler logon startup & single-instance lock for Spidey Voice."""
 
-import os
 from pathlib import Path
 import subprocess
 import sys

@@ -14,7 +14,7 @@ from .action_registry import ActionRegistry
 from .application_manager import ApplicationManager
 from .audit_logger import AuditLogger
 from .file_manager import FileManager
-from .models import ActionRequest, ActionResult, hash_params
+from .models import ActionRequest, ActionResult
 from .permission_manager import PermissionManager
 from .screen_manager import ScreenManager
 from .system_manager import SystemManager
@@ -45,6 +45,7 @@ class ActionExecutor:
         project_paths: Optional[Dict[str, str]] = None,
         gemini_provider: Optional[Any] = None,
         settings_path: Optional[Path] = None,
+        nvidia_provider: Optional[Any] = None,
     ):
         self.registry = registry or ActionRegistry()
         self.permissions = permissions or PermissionManager()
@@ -56,6 +57,7 @@ class ActionExecutor:
         self.audit = audit or AuditLogger()
         self.project_paths = dict(project_paths or DEFAULT_PROJECTS)
         self.gemini_provider = gemini_provider
+        self.nvidia_provider = nvidia_provider
         self._scope = threading.local()
         self._exec_lock = threading.Lock()
         self._completed_ids: set = set()
@@ -132,6 +134,8 @@ class ActionExecutor:
             return ActionResult(ok=False, action_id=req.action_id, action_name=req.action_name, status='blocked', message=reason, error=reason)
 
         if decision == 'confirm':
+            if req.action_name == 'capture_screen':
+                req.parameters['vision_provider'] = self._vision_provider(active_provider_id)
             if req.action_name in ('navigate_ui', 'read_ui', 'installed_launch', 'admin_launch'):
                 try:
                     if req.action_name in ('installed_launch', 'admin_launch') and self.apps.allowed_apps is not None:
@@ -200,6 +204,13 @@ class ActionExecutor:
         finally:
             self._scope.callbacks = previous
 
+    def _vision_provider(self, pid):
+        if pid == 'auto':
+            if self.nvidia_provider and self.nvidia_provider.is_configured():
+                return 'nvidia'
+            return 'gemini'
+        return pid
+
     def _describe_confirmation(self, req: ActionRequest) -> tuple[str, List[str], str]:
         p = req.parameters
         if req.action_name == 'planned_task':
@@ -207,13 +218,14 @@ class ActionExecutor:
                      for i, step in enumerate(p['steps'], 1)]
             return 'Run this plan?\n' + '\n'.join(steps), [], ''
         if req.action_name == 'project_test':
-            return 'Run test_spidey.py in the local project with Python?', [], ''
+            return 'Run the local Spidey test suite?', [], ''
         if req.action_name in ('navigate_ui', 'read_ui', 'installed_launch', 'admin_launch'):
             return desktop.describe(req), [], p.get('exe', '')
         if req.action_name == 'capture_screen':
             target = 'entire screen' if p.get('full_screen') else 'active window'
-            return (f'Capture the {target}? With Gemini Cloud selected, Spidey sends the image '
-                    'and your question to Gemini for analysis.', [], '')
+            name = {'gemini':'Gemini', 'nvidia':'NVIDIA'}.get(p.get('vision_provider'))
+            detail = f'Send the image and question to {name} for analysis?' if name else 'Keep the capture local?'
+            return f'Capture the {target}? {detail}', [], ''
         if req.action_name == 'create_directory':
             return f'Create folder "{p.get("name")}"?', [str(p.get('name'))], str(p.get('parent') or self.files.allowed_roots[0])
         if req.action_name == 'delete_file':
@@ -269,9 +281,9 @@ class ActionExecutor:
             return browser.run({'home': True} if name == 'youtube_home' else p, cancelled, progress)
         if name in ('project_status', 'project_test'):
             testing = name == 'project_test'
-            argv = [sys.executable, '-B', 'test_spidey.py'] if testing else ['git', 'status', '--short']
+            argv = [sys.executable, '-B', '-m', 'unittest', 'discover', '-s', 'tests'] if testing else ['git', 'status', '--short']
             try:
-                run = subprocess.run(argv, cwd=Path(__file__).resolve().parents[1], timeout=90,
+                run = subprocess.run(argv, cwd=PROJECT_DIR, timeout=90,
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                      text=True, errors='replace', stdin=subprocess.DEVNULL)
             except subprocess.TimeoutExpired:
@@ -371,6 +383,8 @@ class ActionExecutor:
             return self.files.search_files(p['query'], extension=p.get('extension'), directory=p.get('directory'), latest_only=bool(p.get('latest_only')))
         if name == 'list_directory':
             return self.files.list_directory(p.get('directory'))
+        if name == 'local_media':
+            return self.files.open_local_media(p['title'])
         if name == 'open_file':
             return self.files.open_file(p['path'])
         if name == 'create_directory':
@@ -396,10 +410,13 @@ class ActionExecutor:
         if name == 'get_time_date':
             return self.system.get_time_date()
         if name == 'capture_screen':
+            if p.get('vision_provider') != self._vision_provider(active_provider_id):
+                return False, 'The vision provider changed. Request the capture again.', {}
             return self.screen.capture_and_analyze(
                 full_screen=bool(p.get('full_screen', False)),
                 question=str(p.get('question') or ''),
                 gemini_provider=self.gemini_provider,
-                active_provider_id=active_provider_id,
+                active_provider_id=p['vision_provider'],
+                nvidia_provider=self.nvidia_provider,
             )
         return False, f'Unsupported action "{name}".', {}

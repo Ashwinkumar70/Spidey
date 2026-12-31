@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 import re
 import threading
 import time
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 
 class TaskStopped(Exception):
@@ -71,6 +71,24 @@ class BrowserAgent:
             self.page.set_default_timeout(7000)
         return self.page
 
+    def _focus_page(self, check):
+        from playwright.sync_api import Error
+        for attempt in range(2):
+            try:
+                page = self._new_page()
+                page.bring_to_front()
+                return page
+            except Error as exc:
+                # Playwright processes close events on the next synchronous call.
+                disconnected = self.browser is not None and not self.browser.is_connected()
+                closed = self.page is not None and self.page.is_closed()
+                if attempt or not (disconnected or closed or type(exc).__name__ == 'TargetClosedError'):
+                    raise
+                self.page = None
+                if disconnected:
+                    self.browser = None
+                check('reopening Google Chrome')
+
     def close(self):
         def finish():
             if self.driver:
@@ -87,33 +105,46 @@ class BrowserAgent:
         stage = 'starting Google Chrome'
         try:
             check(stage)
-            page = self._new_page()
-            page.bring_to_front()
+            page = self._focus_page(check)
             for attempt in range(2):
                 try:
                     stage = 'opening YouTube' if attempt == 0 else 'retrying YouTube'
                     check(stage)
-                    page.goto('https://www.youtube.com/', wait_until='domcontentloaded', timeout=12000)
-                    if self._blocked(page):
-                        return False, 'YouTube needs your attention in Chrome. Complete the prompt and retry.', {}
-                    stage = 'entering your search'
-                    check(stage)
-                    box = page.locator('input[name="search_query"]:visible, input#search:visible').first
-                    submit = page.locator('button.ytSearchboxComponentSearchButton:visible, button#search-icon-legacy:visible, button[aria-label="Search"]:visible').first
-                    submit.wait_for(state='visible')
-                    if plan.get('home'):
-                        return True, 'YouTube is open in Chrome.', {'url': page.url}
-                    check()
-                    box.click()
-                    box.fill(plan['query'])
-                    check()
-                    submit.click()
+                    current = urlsplit(page.url)
+                    if (not attempt and plan.get('play') and plan.get('first')
+                            and current.scheme == 'https' and current.netloc == 'www.youtube.com'
+                            and current.path == '/results'
+                            and parse_qs(current.query).get('search_query') == [plan['query']]):
+                        check('using the open YouTube results')
+                        if self._blocked(page):
+                            return False, 'Please complete the YouTube prompt in Chrome, then try again.', {}
+                    elif attempt and not plan.get('home'):
+                        url = 'https://www.youtube.com/results?' + urlencode({'search_query': plan['query']})
+                        page.goto(url, wait_until='domcontentloaded', timeout=12000)
+                        if self._blocked(page):
+                            return False, 'Please complete the YouTube prompt in Chrome, then try again.', {}
+                    else:
+                        page.goto('https://www.youtube.com/', wait_until='domcontentloaded', timeout=12000)
+                        if self._blocked(page):
+                            return False, 'YouTube needs your attention in Chrome. Complete the prompt and retry.', {}
+                        stage = 'entering your search'
+                        check(stage)
+                        box = page.locator('input[name="search_query"]:visible, input#search:visible').first
+                        submit = page.locator('button.ytSearchboxComponentSearchButton:visible, button#search-icon-legacy:visible, button[aria-label="Search"]:visible').first
+                        submit.wait_for(state='visible')
+                        if plan.get('home'):
+                            return True, 'YouTube is open in Chrome.', {'url': page.url}
+                        check()
+                        box.click()
+                        box.fill(plan['query'])
+                        check()
+                        submit.click()
                     stage = 'checking the search results'
                     check(stage)
                     page.wait_for_url('https://www.youtube.com/results?*', wait_until='commit')
                     if parse_qs(urlsplit(page.url).query).get('search_query') != [plan['query']]:
                         return False, 'The YouTube query changed. Please check the search tab.', {}
-                    links = page.locator('ytd-video-renderer a#video-title')
+                    links = page.locator('ytd-video-renderer a#video-title:visible')
                     links.first.wait_for(state='visible', timeout=8500)
                     rows = links.evaluate_all("""nodes => nodes.slice(0, 15).map(a => ({
                         title: a.title || a.innerText, href: a.href
@@ -127,11 +158,15 @@ class BrowserAgent:
                 return False, 'YouTube opened, but I could not verify a matching video.', {}
             _, title, vid = ranked[0]
             data = {'title': title, 'url': page.url, 'matches': len(ranked)}
-            if not plan['play']:
+            from ai.task_planner import MUSIC
+            if not plan['play'] or MUSIC.search(title):
+                data['first_title'] = rank_results(plan['query'], rows, first=True)[0][1]
+                if plan['play']:
+                    return True, f'I found “{title}”. Automatic YouTube song playback is unavailable.', data
                 return True, f'I found {len(ranked)} matches on YouTube. One is “{title}”.', data
             stage = 'opening the matching video'
             check(stage)
-            page.locator(f'ytd-video-renderer a#video-title[href^="/watch?v={vid}"]').first.click()
+            page.locator(f'ytd-video-renderer a#video-title[href^="/watch?v={vid}"]:visible').first.click()
             page.wait_for_url(f'https://www.youtube.com/watch?v={vid}*', wait_until='commit')
             data['url'] = 'https://www.youtube.com/watch?v=' + vid
             stage = 'verifying video playback'
@@ -174,8 +209,13 @@ class BrowserAgent:
         except TaskStopped:
             return False, 'Browser task stopped.', {}
         except Error as exc:
-            if self.page and not self.page.is_closed() and self._blocked(self.page):
-                return False, 'Please complete the YouTube prompt in Chrome, then try again.', {}
+            if stage == 'starting Google Chrome':
+                return False, 'I couldn’t open a Chrome window. Check that Google Chrome is installed and can start.', {'stage':stage, 'error':type(exc).__name__}
+            try:
+                if self.page and not self.page.is_closed() and self._blocked(self.page):
+                    return False, 'Please complete the YouTube prompt in Chrome, then try again.', {}
+            except Error:
+                pass
             return False, f'I had trouble {stage}. Please check Chrome and your connection.', {'stage': stage, 'error': type(exc).__name__}
 
     @staticmethod

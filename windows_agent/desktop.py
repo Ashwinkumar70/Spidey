@@ -62,15 +62,19 @@ def _key_codes(keys):
     names = {'tab': VK_TAB, 'enter': VK_RETURN, 'escape': VK_ESCAPE, 'esc': VK_ESCAPE,
              'left': VK_LEFT, 'right': VK_RIGHT, 'up': VK_UP, 'down': VK_DOWN,
              'home': VK_HOME, 'end': VK_END, 'page down': VK_NEXT, 'page up': VK_PRIOR,
-             'space': VK_SPACE}
-    keys = re.sub(r'\s*\+\s*', ' ', keys.lower().replace('control ', 'ctrl '))
+             'space': VK_SPACE, 'space bar': VK_SPACE, 'backspace': 8, 'delete': 46}
+    keys = re.sub(r'\s*(?:\+|\bplus\b)\s*', ' ', keys.lower().replace('control', 'ctrl'))
+    keys = re.sub(r'^(?:the )?(\w+) arrow(?: key)?$', r'\1', keys)
+    keys = re.sub(r'^the | key$', '', keys)
+    if re.fullmatch('[a-z0-9]', keys):
+        return [ord(keys.upper())]
     if keys in names:
         return [names[keys]]
     if keys == 'shift tab':
         return [VK_SHIFT, VK_TAB]
-    if re.fullmatch(r'ctrl [acfnosz]', keys):
+    if re.fullmatch(r'ctrl [acfnoszy]', keys):
         return [VK_CONTROL, ord(keys[-1].upper())]
-    raise DesktopError('Use a navigation key or Ctrl+A, C, F, N, O, S or Z.')
+    raise DesktopError('Use a navigation key, letter, digit, Backspace, Delete or Ctrl+A/C/F/N/O/S/Y/Z.')
 
 
 def parse(command):
@@ -88,7 +92,7 @@ def parse(command):
     match = re.fullmatch(r'read (?:window|visible text in) (.+)', q, re.I)
     if match:
         return 'read_ui', {'target': match[1].strip('"')}
-    verbs = r'(?:click|select|press|focus|type|scroll|double click|right click|move mouse to)'
+    verbs = r'(?:click|select|press|focus|type|scroll|double[ -]click|right[ -]click|left[ -]click|move (?:the )?(?:mouse|cursor) to)'
     head = re.fullmatch(r'(?:in|on) (.+?)(?:,\s*|\s+)(' + verbs + r' .+)', q, re.I)
     tail = re.fullmatch(r'(' + verbs + r' .+) (?:in|on) (.+)', q, re.I)
     if head:
@@ -100,16 +104,27 @@ def parse(command):
     steps = []
     # Quoted text is always one literal, never an additional instruction.
     for part in re.split(r'\s+(?:and\s+)?then\s+(?=(?:[^"]*"[^"]*")*[^"]*$)', body, flags=re.I):
-        match = re.fullmatch(r'(' + verbs + r') (.+)', part.strip().rstrip(','), re.I)
+        match = re.fullmatch(r'(' + verbs + r') (.+)', part.strip().rstrip(',.!'), re.I)
         if not match or len(steps) >= 10:
             raise DesktopError('Use up to ten named actions separated by “then”.')
         op, arg = match[1].lower(), match[2].strip()
+        op = 'move mouse to' if op.startswith('move ') else op.replace('-', ' ')
         step = {'op': op, 'arg': arg.strip('"')}
+        if op in ('click', 'left click', 'double click', 'right click', 'move mouse to'):
+            point = re.fullmatch(r'(?:at )?(\d{1,5})(?:,\s*|\s+)(\d{1,5})', arg, re.I)
+            if point and (op == 'move mouse to' or arg.lower().startswith('at ')):
+                step['point'] = [int(value) for value in point.groups()]
+                step['arg'] = 'at window position %d, %d' % tuple(step['point'])
+            elif not arg.startswith('"'):
+                step['arg'] = re.sub(r'^(?:on )?(?:the )?', '', arg, flags=re.I)
         if op == 'type':
-            field = re.fullmatch(r'"([^"]+)" (?:into|in) (.+)', arg, re.I)
+            field = re.fullmatch(r'(?:"([^"]+)"|([^"]+?)) (?:into|in) (.+)', arg, re.I)
             if not field:
                 raise DesktopError('Use: In APP type "text" into FIELD.')
-            step.update(text=field[1], arg=field[2].strip('"'))
+            value = field[1] or field[2]
+            if not value.isprintable() or len(value) > 500:
+                raise DesktopError('Use up to 500 printable characters.')
+            step.update(text=value, arg=field[3].strip('"'))
         elif op == 'press':
             _key_codes(arg)
         elif op == 'scroll' and arg.lower() not in ('up', 'down'):
@@ -124,12 +139,27 @@ def prepare(req, manager):
     p = req.parameters
     if req.action_name in ('navigate_ui', 'read_ui'):
         p['window'] = _window(manager, p['target'])
+        if any('point' in s for s in p.get('steps', [])):
+            import win32gui
+            hwnd = p['window']['hwnd']
+            if win32gui.IsIconic(hwnd):
+                raise DesktopError('Restore the window before choosing a position.')
+            p['bounds'] = list(win32gui.GetClientRect(hwnd))
+            for step in p['steps']:
+                if 'point' in step:
+                    _check_point(step['point'], p['bounds'])
     elif req.action_name in ('installed_launch', 'admin_launch'):
         with apartment():
             item = resolve_app(p['application'])
             p['identity'] = item.Path
             if req.action_name == 'admin_launch':
                 p['exe'] = _executable(item)
+
+
+def _check_point(point, bounds):
+    x, y = point
+    if not (0 <= x < bounds[2] and 0 <= y < bounds[3]):
+        raise DesktopError('That position is outside the window. Use coordinates from the top left of its content.')
 
 
 def _executable(item):
@@ -154,6 +184,8 @@ def describe(req):
         return f'In {p["window"]["title"]}, ' + ', then '.join(actions) + '?'
     if req.action_name == 'admin_launch':
         return f'Ask Windows to run {p["application"]} as administrator? Review the Windows approval prompt.'
+    if 'playlist' in p:
+        return f'Open Apple Music and play “{p["playlist"]}” from your library?'
     return f'Open the installed app “{p["application"]}”?'
 
 
@@ -176,7 +208,11 @@ def run(req, executor):
                     raise DesktopError('The executable changed. Please request it again.')
                 win32api.ShellExecute(0, 'runas', p['exe'], None, None, 1)
                 return True, 'Windows accepted the administrator launch request.', {}
+            if 'playlist' in p and item.Path != 'AppleInc.AppleMusicWin_nzyj5cx40ttqa!App':
+                raise DesktopError('I could not verify the Apple Music app.')
             item.InvokeVerb()
+            if 'playlist' in p:
+                return _library_playlist(executor, p['playlist'])
             return True, f'Asked Windows to open {item.Name}.', {}
         from comtypes.client import GetModule, CreateObject
         api = GetModule('UIAutomationCore.dll')
@@ -184,7 +220,9 @@ def run(req, executor):
         if req.action_name == 'inspect_ui':
             win = _window(executor.windows, p['target'])
             items = [f'{kind} — {label}' for _, kind, label in _controls(ui, api, win['hwnd'])]
-            return True, f'Found {len(items)} visible controls in {win["title"]}.', {'items': items}
+            import win32gui
+            _, _, width, height = win32gui.GetClientRect(win['hwnd'])
+            return True, f'Found {len(items)} visible controls in {win["title"]}. Content size is {width} by {height}.', {'items': items}
         if req.action_name == 'read_ui':
             win = p['window']
             if win not in executor.windows.list_windows():
@@ -194,21 +232,83 @@ def run(req, executor):
         if not _input_lock.acquire(blocking=False):
             raise DesktopError('Another navigation task is active.')
         try:
+            stopped, progress = getattr(executor._scope, 'callbacks', None) or (lambda: False, lambda _: None)
             for index, step in enumerate(p['steps']):
                 executor.refresh_settings()
-                if executor.permissions.emergency_stopped or not executor.permissions.enabled:
+                if stopped() or executor.permissions.emergency_stopped or not executor.permissions.enabled:
                     raise DesktopError('Windows control was stopped.')
+                progress(f'Step {index+1}: {step["op"]}')
                 win = p['window']
                 if win not in executor.windows.list_windows():
                     raise DesktopError('The target window changed. Please inspect it again.')
                 try:
-                    _act(ui, api, win['hwnd'], step)
+                    _act(ui, api, win['hwnd'], step, p.get('bounds'))
                 except DesktopError as exc:
                     raise DesktopError(f'Stopped at step {index+1}. {exc}') from exc
                 time.sleep(.12)
             return True, f'Completed {len(p["steps"])} step(s) in {win["title"]}.', {}
         finally:
             _input_lock.release()
+
+
+def _library_playlist(executor, title):
+    """Only select an exact library entry. Never search the public catalog."""
+    from comtypes.client import CreateObject, GetModule
+    import win32process
+    import win32api
+    import win32con
+    from pathlib import Path
+    api = GetModule('UIAutomationCore.dll')
+    ui = CreateObject(api.CUIAutomation, interface=api.IUIAutomation)
+    deadline = time.monotonic() + 8
+    stopped, _ = getattr(executor._scope, 'callbacks', None) or (lambda: False, None)
+    while time.monotonic() < deadline and not stopped():
+        matches = [w for w in executor.windows.list_windows() if w['title'] == 'Apple Music']
+        if len(matches) == 1:
+            hwnd = matches[0]['hwnd']
+            pid = win32process.GetWindowThreadProcessId(hwnd)[1]
+            proc = win32api.OpenProcess(win32con.PROCESS_QUERY_INFORMATION | win32con.PROCESS_VM_READ, False, pid)
+            try:
+                path = Path(win32process.GetModuleFileNameEx(proc, 0))
+            finally:
+                proc.Close()
+            if path.name.lower() != 'applemusic.exe' or 'appleinc.applemusicwin_' not in str(path).lower():
+                raise DesktopError('I could not verify the Apple Music window.')
+            controls = list(_controls(ui, api, hwnd))
+            if any(e.CurrentAutomationId == 'Sidebar_AllPlaylists' for e, _, _ in controls):
+                break
+        time.sleep(.2)
+    else:
+        raise DesktopError('I could not see the Apple Music library.')
+    entries = [e for e, _, name in controls if name.casefold() == title.casefold()
+               and e.CurrentAutomationId.startswith('Sidebar_Playlist')
+               and e.CurrentControlType == api.UIA_ListItemControlTypeId]
+    if len(entries) != 1:
+        if any(label == 'Sign in' for _, _, label in controls):
+            raise DesktopError('Apple Music is open. Sign in to see your library playlists.')
+        raise DesktopError(f'I couldn’t find a unique visible playlist named “{title}” in your library.')
+    if stopped():
+        raise DesktopError('Cancelled.')
+    entry = entries[0]
+    selection = entry.GetCurrentPattern(api.UIA_SelectionItemPatternId)
+    if not selection:
+        raise DesktopError('Select the playlist in the Apple Music sidebar.')
+    selection = selection.QueryInterface(api.IUIAutomationSelectionItemPattern)
+    selection.Select()
+    # Require a playlist-specific play button, never the global transport.
+    for _ in range(16):
+        time.sleep(.2)
+        if stopped() or not selection.CurrentIsSelected:
+            raise DesktopError('The selection changed. Playback cancelled.')
+        buttons = [e for e, _, name in _controls(ui, api, hwnd)
+                   if e.CurrentControlType == api.UIA_ButtonControlTypeId
+                   and name.casefold() in ('play ' + title.casefold(), 'play playlist ' + title.casefold())]
+        if len(buttons) == 1 and _belongs_to(ui, buttons[0], hwnd):
+            invoke = buttons[0].GetCurrentPattern(api.UIA_InvokePatternId)
+            if invoke and not stopped():
+                invoke.QueryInterface(api.IUIAutomationInvokePattern).Invoke()
+                return True, f'I asked Apple Music to play “{title}”.', {}
+    raise DesktopError('I selected your playlist. I couldn’t verify its Play button.')
 
 
 def _controls(ui, api, hwnd, text_only=False):
@@ -245,10 +345,10 @@ def _belongs_to(ui, element, hwnd):
     return False
 
 
-def _act(ui, api, hwnd, step):
+def _act(ui, api, hwnd, step, bounds=None):
     import win32api, win32gui, win32con
     op, arg = step['op'], step['arg']
-    if op in ('press', 'scroll', 'double click', 'right click', 'move mouse to'):
+    if 'point' in step or op in ('press', 'scroll', 'left click', 'double click', 'right click', 'move mouse to') or (op == 'type' and arg.lower() == 'focused field'):
         if win32gui.GetForegroundWindow() != hwnd:
             try:
                 if win32gui.IsIconic(hwnd):
@@ -265,6 +365,12 @@ def _act(ui, api, hwnd, step):
             time.sleep(.15)
         if win32gui.GetForegroundWindow() != hwnd:
             raise DesktopError('Select the requested window and try again. No input sent.')
+    if 'point' in step:
+        if list(win32gui.GetClientRect(hwnd)) != bounds:
+            raise DesktopError('The window was resized. Please choose a new position.')
+        _check_point(step['point'], bounds)
+        point = win32gui.ClientToScreen(hwnd, tuple(step['point']))
+        return _pointer(hwnd, point, op)
     if op == 'press':
         keys = _key_codes(arg)
         focused = ui.GetFocusedElement()
@@ -300,8 +406,14 @@ def _act(ui, api, hwnd, step):
             raise DesktopError('No unique scrollable panel. Try pressing Page Down or Page Up.')
         panels[0].Scroll(api.ScrollAmount_NoAmount, api.ScrollAmount_LargeIncrement if arg.lower() == 'down' else api.ScrollAmount_LargeDecrement)
         return
-    matches = [e for e, kind, name in _controls(ui, api, hwnd)
-               if arg.casefold() in (name.casefold(), f'{kind} {name}'.casefold())]
+    if op == 'type' and arg.lower() == 'focused field':
+        focused = ui.GetFocusedElement()
+        if not focused or not _belongs_to(ui, focused, hwnd):
+            raise DesktopError('Cannot verify the focused field.')
+        matches = [focused]
+    else:
+        matches = [e for e, kind, name in _controls(ui, api, hwnd)
+                   if arg.casefold() in (name.casefold(), f'{kind} {name}'.casefold(), f'{name} {kind}'.casefold())]
     if len(matches) != 1:
         raise DesktopError('No unique visible control matches. Inspect the window to check its labels.')
     element = matches[0]
@@ -327,16 +439,30 @@ def _act(ui, api, hwnd, step):
                 getattr(interface, method)()
                 return
         raise DesktopError('This control has no supported click action.')
-    elif op in ('double click', 'right click', 'move mouse to'):
+    elif op in ('left click', 'double click', 'right click', 'move mouse to'):
         box = element.CurrentBoundingRectangle
         point = ((box.left + box.right)//2, (box.top + box.bottom)//2)
-        win32api.SetCursorPos(point)
-        if op == 'move mouse to':
-            return
-        down, up = (8, 16) if op == 'right click' else (2, 4)
-        for _ in range(2 if op == 'double click' else 1):
-            if (win32gui.GetForegroundWindow() != hwnd or win32gui.GetCursorPos() != point
-                    or win32gui.GetAncestor(win32gui.WindowFromPoint(point), 2) != hwnd):
-                raise DesktopError('The target moved or is covered.')
-            win32api.mouse_event(down, 0, 0)
-            win32api.mouse_event(up, 0, 0)
+        _pointer(hwnd, point, op)
+
+
+def _pointer(hwnd, point, op):
+    import win32api, win32gui, win32con
+    def check_target():
+        if (win32gui.GetForegroundWindow() != hwnd
+                or win32gui.GetAncestor(win32gui.WindowFromPoint(point), 2) != hwnd):
+            raise DesktopError('The target moved or is covered.')
+        if any(win32api.GetAsyncKeyState(k) & 0x8000 for k in (
+                win32con.VK_LBUTTON, win32con.VK_RBUTTON, win32con.VK_CONTROL,
+                win32con.VK_SHIFT, win32con.VK_MENU, win32con.VK_LWIN, win32con.VK_RWIN)):
+            raise DesktopError('Release held mouse buttons and modifier keys first.')
+    check_target()
+    win32api.SetCursorPos(point)
+    if op == 'move mouse to':
+        return
+    down, up = (8, 16) if op == 'right click' else (2, 4)
+    for _ in range(2 if op == 'double click' else 1):
+        check_target()
+        if win32gui.GetCursorPos() != point:
+            raise DesktopError('The cursor moved.')
+        win32api.mouse_event(down, 0, 0)
+        win32api.mouse_event(up, 0, 0)

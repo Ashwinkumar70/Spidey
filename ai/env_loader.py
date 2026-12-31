@@ -35,9 +35,7 @@ def load_dotenv_file(env_path: Optional[Path] = None, override_empty: bool = Tru
         if not key:
             continue
         existing = clean_env_value(os.environ.get(key, ''))
-        if not existing and override_empty:
-            os.environ[key] = val
-        elif key not in os.environ:
+        if key not in os.environ or (override_empty and not existing):
             os.environ[key] = val
         loaded[key] = os.environ.get(key, '')
     return loaded

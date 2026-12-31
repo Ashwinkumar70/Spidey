@@ -177,6 +177,29 @@ class FileManager:
         items = sorted(p.name for p in target.iterdir())[:60]
         return True, f'Listed {len(items)} item(s) in {target}.', {'directory': str(target), 'items': items}
 
+    def open_local_media(self, title: str) -> Tuple[bool, str, Dict[str, Any]]:
+        """Match an approved local audio or video file by name, never a URL or command."""
+        if not title.isprintable() or any(c in title for c in '/\\:*?<>|"') or title in ('.', '..'):
+            return False, 'Give me a filename without a path or URL.', {}
+        formats = {'.mp3', '.wav', '.mp4'}
+        exact, partial = [], []
+        _, _, data = self.search_files(title, limit=200)
+        for name in data.get('files', []):
+            ok, path, _ = self.resolve_safe_path(name)
+            if not ok or not path or path.suffix.lower() not in formats or not path.is_file():
+                continue
+            if title.casefold() not in path.name.casefold():
+                continue
+            matches = exact if title.casefold() in (path.stem.casefold(), path.name.casefold()) else partial
+            if path not in matches:
+                matches.append(path)
+        candidates = exact or partial
+        if not candidates:
+            return False, f'I couldn’t find “{title}” in the allowed folders. Use an MP3, WAV or MP4 file in an allowed folder.', {}
+        if len(candidates) != 1:
+            return False, 'Several files match. Please give the full filename.', {'files': list(map(str, candidates[:5]))}
+        return self.open_file(str(candidates[0]))
+
     def open_file(self, path: str, folder_only=False) -> Tuple[bool, str, Dict[str, Any]]:
         ok, resolved, err = self.resolve_safe_path(path)
         if not ok or not resolved:

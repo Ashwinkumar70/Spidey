@@ -40,21 +40,22 @@ def score_wake_transcript(transcript: str, target: str = 'hey spidey') -> float:
     norm = normalize_wake_text(transcript)
     if not norm:
         return 0.0
-    if target in norm or any(v in norm for v in WAKE_VARIANTS):
-        return 1.0
     words = norm.split()
     if len(words) < 2:
-        return SequenceMatcher(None, 'spidey', norm).ratio() * 0.65
-    best = 0.0
-    for i in range(len(words) - 1):
-        w1, w2 = words[i], words[i + 1]
-        prefix_sim = max(SequenceMatcher(None, p, w1).ratio() for p in ('hey', 'hi', 'ok', 'a'))
-        name_sim = max(SequenceMatcher(None, n, w2).ratio() for n in ('spidey', 'spidy', 'spider'))
-        if prefix_sim >= 0.66 and name_sim >= 0.72:
-            best = max(best, (prefix_sim * 0.35 + name_sim * 0.65))
-        else:
-            best = max(best, name_sim * 0.6)
-    return round(best, 4)
+        return 0.0
+    prefix = ' '.join(words[:2])
+    if prefix == target or prefix in WAKE_VARIANTS:
+        return 1.0
+    if words[0] not in ('hey', 'hi', 'ok', 'here'):
+        return 0.0
+    return max(SequenceMatcher(None, name, words[1]).ratio()
+               for name in ('spidey', 'spidy', 'spider'))
+
+
+def wake_command(transcript: str) -> str:
+    """Only an explicit leading invocation can authorize an inline command."""
+    match = re.match(r'^\s*(?:hey|hi|ok)[,\s]+spid(?:ey|y)\b[,.!?:\s-]*', transcript, re.I)
+    return transcript[match.end():].strip() if match else ''
 
 
 def float32_to_int16_pcm(frame: np.ndarray) -> np.ndarray:
@@ -75,13 +76,17 @@ class HeySpideyWakeDetector:
         rms_gate: float = 0.0035,
         cooldown_s: float = 2.5,
         transcribe_fn: Optional[Callable[[np.ndarray], str]] = None,
+        end_silence_frames: int = 1,
     ):
         self.sample_rate = sample_rate
         self.threshold = float(threshold)
         self.rms_gate = float(rms_gate)
         self.cooldown_s = float(cooldown_s)
         self._transcribe_fn = transcribe_fn
-        self._ring: Deque[np.ndarray] = deque(maxlen=24)  # ~1.9s at 80ms/frame
+        self.end_silence_frames = max(1, end_silence_frames)
+        self._ring: Deque[np.ndarray] = deque(maxlen=150)
+        self._quiet = 0
+        self._overflow = False
         self._last_trigger_ts = 0.0
         self._speech_frames = 0
 
@@ -93,6 +98,8 @@ class HeySpideyWakeDetector:
 
     def reset(self) -> None:
         self._ring.clear()
+        self._quiet = 0
+        self._overflow = False
         self._speech_frames = 0
 
     def feed_frame(self, frame: np.ndarray) -> Tuple[bool, float, str]:
@@ -102,33 +109,36 @@ class HeySpideyWakeDetector:
             return False, 0.0, ''
 
         mono = np.asarray(frame, dtype=np.float32)
-        self._ring.append(mono)
         rms = float(np.sqrt(np.mean(mono * mono))) if mono.size else 0.0
+        if self._speech_frames == 0 and rms < self.rms_gate:
+            if len(self._ring) >= 2:
+                self._ring.popleft()
+            self._ring.append(mono.copy())
+            return False, 0.0, ''
 
+        if len(self._ring) == self._ring.maxlen:
+            self._overflow = True
+        self._ring.append(mono.copy())
         if rms >= self.rms_gate:
             self._speech_frames += 1
-            if self._speech_frames >= 18 and self._transcribe_fn is not None:
-                audio = np.concatenate(list(self._ring), axis=0)
-                self._speech_frames = 0
-                transcript = self._transcribe_fn(audio)
-                score = score_wake_transcript(transcript)
-                if score >= self.threshold:
-                    self._last_trigger_ts = now
-                    self._ring.clear()
-                    return True, score, transcript
-        else:
-            if self._speech_frames >= 3 and self._transcribe_fn is not None:
-                audio = np.concatenate(list(self._ring), axis=0)
-                self._speech_frames = 0
-                transcript = self._transcribe_fn(audio)
-                score = score_wake_transcript(transcript)
-                if score >= self.threshold:
-                    self._last_trigger_ts = now
-                    self._ring.clear()
-                    return True, score, transcript
-                return False, score, transcript
-            self._speech_frames = 0
-        return False, 0.0, ''
+            self._quiet = 0
+            return False, 0.0, ''
+
+        self._quiet += 1
+        if self._quiet < self.end_silence_frames:
+            return False, 0.0, ''
+        # Never interpret an incomplete recording as a command.
+        if self._overflow or self._speech_frames < 3 or self._transcribe_fn is None:
+            self.reset()
+            return False, 0.0, ''
+        audio = np.concatenate(self._ring)
+        self.reset()
+        transcript = self._transcribe_fn(audio)
+        score = score_wake_transcript(transcript)
+        if score >= self.threshold:
+            self._last_trigger_ts = time.monotonic()
+            return True, score, transcript
+        return False, score, transcript
 
 
 class HybridWakeWordDetector:
@@ -147,6 +157,7 @@ class HybridWakeWordDetector:
         language: str = 'auto',
         transcribe_fn: Optional[Callable[[np.ndarray], str]] = None,
         oww_model_factory: Optional[Callable[..., Any]] = None,
+        silence_s: float = 0.75,
     ):
         self.engine = engine
         self.model_path = str(model_path or '').strip()
@@ -165,6 +176,7 @@ class HybridWakeWordDetector:
             threshold=whisper_threshold,
             cooldown_s=self.cooldown_s,
             transcribe_fn=transcribe_fn,
+            end_silence_frames=max(3, round(silence_s / .08)),
         )
         self._init_oww_if_available()
 
@@ -206,8 +218,11 @@ class HybridWakeWordDetector:
         cooldown_s: Optional[float] = None,
         fallback_enabled: Optional[bool] = None,
         language: Optional[str] = None,
+        silence_s: Optional[float] = None,
     ) -> None:
         reinit = False
+        if silence_s is not None:
+            self.fallback.end_silence_frames = max(3, round(silence_s / .08))
         if engine is not None and engine != self.engine:
             self.engine = engine
             reinit = True

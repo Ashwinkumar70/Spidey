@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple
 DEFAULT_STORE_PATH = Path(__file__).with_name('user_profile.json')
 
 SECRET_PATTERNS = (
+    re.compile(r'\bnvapi-[A-Za-z0-9_-]{8,}'),
     re.compile(r'\bsk-(?:proj-)?[A-Za-z0-9_-]{8,}'),
     re.compile(r'\bAIza[0-9A-Za-z_-]{16,}'),
     re.compile(r'\bAQ\.[A-Za-z0-9_-]{16,}'),

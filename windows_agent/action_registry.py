@@ -50,7 +50,16 @@ def _youtube(params):
     return validate_youtube(params)
 
 
+def _validate_launch(params):
+    if 'playlist' in params:
+        if params.get('application') != 'Apple Music':
+            return False, 'Choose an Apple Music library playlist.'
+        return _validate_nonempty_str('playlist', 100)(params)
+    return _validate_nonempty_str('application', 120)(params)
+
+
 ACTION_SPECS: Dict[str, ActionSpec] = {
+    'local_media': ActionSpec('local_media', 'low', ('title',), (), _validate_nonempty_str('title', 200)),
     'youtube_home': ActionSpec('youtube_home', 'low', ()),
     'youtube_task': ActionSpec('youtube_task', 'low', ('query', 'play'), ('first',), _youtube),
     'planned_task': ActionSpec('planned_task', 'high', ('steps',)),
@@ -61,7 +70,7 @@ ACTION_SPECS: Dict[str, ActionSpec] = {
     'inspect_ui': ActionSpec('inspect_ui', 'low', ('target',), (), _validate_nonempty_str('target', 160)),
     'read_ui': ActionSpec('read_ui', 'high', ('target',), (), _validate_nonempty_str('target', 160)),
     'navigate_ui': ActionSpec('navigate_ui', 'high', ('target', 'steps'), (), _validate_nonempty_str('target', 160)),
-    'installed_launch': ActionSpec('installed_launch', 'high', ('application',), (), _validate_nonempty_str('application', 120)),
+    'installed_launch': ActionSpec('installed_launch', 'high', ('application',), ('playlist',), _validate_launch),
     'admin_launch': ActionSpec('admin_launch', 'high', ('application',), (), _validate_nonempty_str('application', 120)),
     'sequence': ActionSpec('sequence', 'low', ('steps',)),
     'browser_search': ActionSpec('browser_search', 'low', ('site', 'query'), ('browser',), _validate_nonempty_str('query', 500)),

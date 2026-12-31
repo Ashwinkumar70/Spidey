@@ -9,9 +9,10 @@ from typing import Callable, Dict, Iterator, List, Optional
 
 from .gemini_provider import GeminiError
 from .metrics import MetricsStore, RequestMetrics
+from .nvidia_provider import NvidiaError
 from .ollama_provider import OllamaError
 from .openai_provider import OpenAIError
-from .output_filter import ReasoningOutputFilter, filter_text
+from .output_filter import ReasoningOutputFilter, filter_text, SAFE_FALLBACK
 from .personalization import PersonalizationStore
 from .provider_manager import ProviderManager
 from .router import classify_question, route_config
@@ -32,7 +33,7 @@ DETAIL_REQUEST_PATTERNS = (
 def _redact_secrets(msg: str) -> str:
     msg = re.sub(r'Bearer\s+[A-Za-z0-9._-]+', 'Bearer [REDACTED]', msg)
     msg = re.sub(r'sk-[A-Za-z0-9_-]{8,}', '[REDACTED_KEY]', msg)
-    return msg
+    return re.sub(r'nvapi-[A-Za-z0-9_-]+', '[REDACTED_KEY]', msg)
 
 
 def wants_detailed_answer(q: str, detail: bool) -> bool:
@@ -179,7 +180,7 @@ class SpideyBrain:
                 web_search is True
                 or (web_search is None and needs_web_search(q))
             )
-            if should_search and provider in ('OpenAI', 'Gemini', 'Ollama'):
+            if should_search and provider in ('OpenAI', 'Gemini', 'Ollama', 'Auto', 'NVIDIA'):
                 ts = time.perf_counter()
                 search_res = self.search_fn(q)
                 m.add_tool_time(time.perf_counter() - ts)
@@ -203,7 +204,6 @@ class SpideyBrain:
             if spoken:
                 instructions += '\n' + speech_style
             collected: List[str] = []
-            flt = ReasoningOutputFilter()
 
             def _run_ollama(model_name: str):
                 messages = self._build_ollama_messages(
@@ -231,6 +231,8 @@ class SpideyBrain:
                         collected.append(safe)
                         yield safe
                 tail = ol_flt.flush()
+                if tail == SAFE_FALLBACK and not collected and provider == 'Auto':
+                    return
                 if tail:
                     m.mark_first_visible()
                     collected.append(tail)
@@ -258,6 +260,8 @@ class SpideyBrain:
                         collected.append(safe)
                         yield safe
                 tail = g_flt.flush()
+                if tail == SAFE_FALLBACK and not collected and provider == 'Auto':
+                    return
                 if tail:
                     m.mark_first_visible()
                     collected.append(tail)
@@ -271,157 +275,87 @@ class SpideyBrain:
                         return f'\n\n**Sources:**\n{refs}'
                 return ''
 
-            def _try_fallback(failed_pid: str):
-                if collected or not self.manager.enable_ollama_fallback:
-                    return None
-                fb = self.manager.fallback_provider or 'ollama'
-                if fb == failed_pid:
-                    return None
-                if fb == 'ollama':
-                    ol_health = self.manager.check_ollama_now()
-                    if ol_health.get('connected') and ol_health.get('models'):
-                        fb_model = str(self.manager.models.get('ollama') or ol_health.get('model') or self.manager.ollama.default_model)
-                        self.last_provider = 'Ollama'
-                        self.last_model = fb_model
-                        m.mark_provider('Ollama', fb_model)
-                        return _run_ollama(fb_model)
-                elif fb == 'gemini' and self.manager.gemini.is_configured():
-                    fb_model = self.manager._active_model_for('gemini')
-                    self.last_provider = 'Gemini'
-                    self.last_model = fb_model
-                    m.mark_provider('Gemini', fb_model)
-                    return _run_gemini(fb_model)
-                elif fb == 'openai' and self.manager.openai.is_configured():
-                    fb_model = self.manager._active_model_for('openai')
-                    self.last_provider = 'OpenAI'
-                    self.last_model = fb_model
-                    m.mark_provider('OpenAI', fb_model)
-                    return self.manager.openai.stream_chat(
-                        query=self._build_openai_input(q, history, history_limit=cfg['history_turns'], history_chars=cfg['history_chars']),
-                        instructions=instructions,
-                        model=fb_model,
-                        detail=effective_detail,
-                        is_cancelled=is_cancelled,
-                        max_output_tokens=cfg['openai_max_tokens'],
-                    )
-                return None
+            def _run_compatible(engine, model_name):
+                output_filter = ReasoningOutputFilter()
+                for chunk in engine.stream_chat(
+                    query=self._build_openai_input(q, history, history_limit=cfg['history_turns'],
+                                                   history_chars=cfg['history_chars']),
+                    instructions=instructions, model=model_name, detail=effective_detail,
+                    is_cancelled=is_cancelled, max_output_tokens=cfg['openai_max_tokens'],
+                ):
+                    m.mark_first_token()
+                    safe = output_filter.feed(chunk)
+                    if safe:
+                        m.mark_first_visible()
+                        collected.append(safe)
+                        yield safe
+                tail = output_filter.flush()
+                if tail == SAFE_FALLBACK and not collected and provider == 'Auto':
+                    return
+                if tail:
+                    m.mark_first_visible()
+                    collected.append(tail)
+                    yield tail
 
-            if provider == 'Gemini' and status['connected']:
+            names = {'openai':'OpenAI', 'gemini':'Gemini', 'nvidia':'NVIDIA', 'ollama':'Ollama'}
+            complex_task = not spoken and (effective_detail or classify_question(q) == 'COMPLEX')
+            failure = ''
+            for index, pid in enumerate(self.manager.candidates(complex_task)):
+                if is_cancelled and is_cancelled():
+                    return
+                engine = getattr(self.manager, pid)
+                model_name = self.manager._active_model_for(pid)
+                if pid != 'ollama' and not engine.is_configured():
+                    if not index:
+                        failure = 'Authentication failed'
+                    continue
+                if pid == 'ollama' and index:
+                    health = self.manager.check_ollama_now()
+                    if not health.get('connected') or model_name not in health.get('models', []):
+                        continue
+                self.last_provider, self.last_model = names[pid], model_name
+                m.mark_provider(self.last_provider, model_name)
                 try:
-                    yield from _run_gemini(str(status['model']))
-                    src_txt = _append_sources()
-                    if src_txt:
-                        yield src_txt
-                    return
-                except GeminiError as exc:
-                    logger.warning('Gemini request failed: %s', _redact_secrets(str(exc)))
-                    fb_gen = _try_fallback('gemini')
-                    if fb_gen is not None:
-                        try:
-                            yield from fb_gen
-                            src_txt = _append_sources()
-                            if src_txt:
-                                yield src_txt
-                            return
-                        except (OllamaError, OpenAIError, GeminiError) as fb_exc:
-                            logger.warning('Fallback failed: %s', _redact_secrets(str(fb_exc)))
+                    if pid == 'ollama':
+                        yield from _run_ollama(model_name)
+                    elif pid == 'gemini':
+                        yield from _run_gemini(model_name)
+                    else:
+                        yield from _run_compatible(engine, model_name)
+                    if is_cancelled and is_cancelled():
+                        return
                     if not collected:
-                        self.last_provider = 'Unavailable'
-                        self.last_model = ''
-                        m.mark_first_visible()
-                        code = getattr(exc, 'status_code', '')
-                        if code == 'Authentication failed':
-                            yield 'Gemini Cloud authentication failed. Check GEMINI_API_KEY.'
-                        elif code == 'Quota exceeded':
-                            yield 'Gemini Cloud quota exceeded. Please check your quota.'
-                        elif code == 'Model unavailable':
-                            yield 'Configured Gemini model is unavailable.'
-                        else:
-                            yield 'Gemini Cloud is unavailable. Check your connection and try again.'
+                        continue
+                    sources = _append_sources()
+                    if sources:
+                        yield sources
                     return
+                except (NvidiaError, OllamaError, OpenAIError, GeminiError) as exc:
+                    if index == 0:
+                        failure = getattr(exc, 'status_code', '')
+                    logger.warning('%s request failed: %s', names[pid], _redact_secrets(str(exc)))
+                    if pid == 'ollama':
+                        self.manager.invalidate_ollama_cache()
+                    if collected:
+                        return  # Never splice a different model into an answer already on screen.
 
-            if provider == 'Gemini' and not status['connected']:
-                self.last_provider = 'Unavailable'
-                self.last_model = str(status['model'])
-                m.mark_first_visible()
-                yield 'Gemini Cloud authentication failed. Check GEMINI_API_KEY.'
-                return
-
-            if provider == 'OpenAI' and status['connected']:
-                try:
-                    for chunk in self.manager.openai.stream_chat(
-                        query=self._build_openai_input(
-                            q, history,
-                            history_limit=cfg['history_turns'],
-                            history_chars=cfg['history_chars'],
-                        ),
-                        instructions=instructions,
-                        model=str(status['model']),
-                        detail=effective_detail,
-                        is_cancelled=is_cancelled,
-                        max_output_tokens=cfg['openai_max_tokens'],
-                    ):
-                        m.mark_first_token()
-                        safe = flt.feed(chunk)
-                        if safe:
-                            m.mark_first_visible()
-                            collected.append(safe)
-                            yield safe
-                    tail = flt.flush()
-                    if tail:
-                        m.mark_first_visible()
-                        collected.append(tail)
-                        yield tail
-                    src_txt = _append_sources()
-                    if src_txt:
-                        yield src_txt
-                    return
-                except OpenAIError as exc:
-                    logger.warning('OpenAI request failed: %s', _redact_secrets(str(exc)))
-                    fb_gen = _try_fallback('openai')
-                    if fb_gen is not None:
-                        try:
-                            yield from fb_gen
-                            src_txt = _append_sources()
-                            if src_txt:
-                                yield src_txt
-                            return
-                        except (OllamaError, GeminiError, OpenAIError) as fb_exc:
-                            logger.warning('Fallback failed: %s', _redact_secrets(str(fb_exc)))
-                            self.manager.invalidate_ollama_cache()
-                    if not collected:
-                        self.last_provider = 'Unavailable'
-                        self.last_model = ''
-                        m.mark_first_visible()
-                        yield FRIENDLY_UNAVAILABLE
-                    return
-
-            if provider == 'Ollama':
-                try:
-                    yield from _run_ollama(str(status['model']))
-                    src_txt = _append_sources()
-                    if src_txt:
-                        yield src_txt
-                    return
-                except OllamaError as exc:
-                    logger.warning('Ollama request failed: %s', _redact_secrets(str(exc)))
-                    self.manager.invalidate_ollama_cache()
-                    if not collected:
-                        self.last_provider = 'Unavailable'
-                        self.last_model = ''
-                        m.mark_first_visible()
-                        yield 'Local Ollama service is unavailable. Make sure Ollama is running on this laptop.'
-                    return
-
-            # Fallback only when neither OpenAI nor Ollama is available
-            tamil = lang == 'ta'
-            cmd = q.lower().strip(' .?!')
-            m.mark_first_token()
+            self.last_provider, self.last_model = 'Unavailable', ''
             m.mark_first_visible()
-            if cmd in ('hello', 'hi', 'வணக்கம்'):
-                yield 'வணக்கம் Ashwin! என்ன உதவி வேண்டும்?' if tamil else 'Hi Ashwin! How can I help?'
-                return
-            yield FRIENDLY_UNAVAILABLE
+            if provider == 'Gemini':
+                yield {'Authentication failed': 'Gemini Cloud authentication failed. Check GEMINI_API_KEY.',
+                       'Quota exceeded': 'Gemini Cloud quota exceeded. Please check your quota.',
+                       'Model unavailable': 'Configured Gemini model is unavailable.'}.get(
+                           failure, 'Gemini Cloud is unavailable. Check your connection and try again.')
+            elif provider == 'Ollama':
+                yield 'Local Ollama service is unavailable. Make sure Ollama is running on this laptop.'
+            elif provider == 'NVIDIA':
+                yield 'NVIDIA is unavailable. Check NVIDIA_API_KEY, the model and your account limits.'
+            elif provider == 'Auto':
+                yield 'No model could answer. Check your cloud keys or start Ollama.'
+            elif not status['connected'] and q.strip().lower() in ('hello','hi','வணக்கம்'):
+                yield 'வணக்கம் Ashwin! என்ன உதவி வேண்டும்?' if lang == 'ta' else 'Hi Ashwin! How can I help?'
+            else:
+                yield FRIENDLY_UNAVAILABLE
         finally:
             self.metrics.record(m.finish())
 

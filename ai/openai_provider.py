@@ -39,7 +39,7 @@ class OpenAIProvider:
             return {'ok': True, 'model': data.get('id', target)}
         except urllib.error.HTTPError as exc:
             return {'ok': False, 'model': target, 'error': f'Model check failed (HTTP {exc.code}).'}
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError):
             return {'ok': False, 'model': target, 'error': 'Could not reach OpenAI to verify model.'}
 
     def test_connection(self, model: Optional[str] = None) -> Dict[str, object]:

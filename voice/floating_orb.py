@@ -1,6 +1,7 @@
 """Floating desktop Spidey orb and Windows system tray controller."""
 
 import math
+import time
 import threading
 import tkinter as tk
 from typing import Callable, Optional
@@ -46,6 +47,7 @@ class FloatingOrbUI:
         on_toggle_mute: Callable[[], bool],
         on_quit: Callable[[], None],
         web_url: str = 'http://127.0.0.1:8765',
+        audio_sources=None,
     ):
         self.on_listen = on_listen
         self.on_interrupt = on_interrupt
@@ -54,7 +56,9 @@ class FloatingOrbUI:
         self.web_url = web_url
 
         self._state = 'SLEEPING'
-        self._phase = 0.0
+        self.audio_sources = audio_sources
+        self._height = 0.0
+        self._last_mode = None
         self._root: Optional[tk.Tk] = None
         self._canvas: Optional[tk.Canvas] = None
         self._drag_x = 0
@@ -126,10 +130,10 @@ class FloatingOrbUI:
 
         sw = root.winfo_screenwidth()
         sh = root.winfo_screenheight()
-        root.geometry(f'72x72+{sw - 104}+{sh - 140}')
+        root.geometry(f'264x68+{max(0, sw - 296)}+{max(0, sh - 144)}')
         root.configure(bg='#010101')
 
-        canvas = tk.Canvas(root, width=72, height=72, bg='#010101', highlightthickness=0)
+        canvas = tk.Canvas(root, width=264, height=68, bg='#010101', highlightthickness=0)
         canvas.pack(fill='both', expand=True)
         self._canvas = canvas
         menu = self._build_menu(root)
@@ -154,21 +158,86 @@ class FloatingOrbUI:
         canvas.bind('<Double-Button-1>', on_double_or_click)
         canvas.bind('<Button-3>', lambda e: menu.tk_popup(e.x_root, e.y_root))
 
+        self._build_wave()
         self._start_tray()
         self._animate()
         root.mainloop()
 
+    def _build_wave(self):
+        c = self._canvas
+        for width, color in [(66, '#414b62'), (64, '#101522')]:
+            c.create_line(34, 34, 230, 34, width=width, fill=color, capstyle=tk.ROUND)
+        # Spider emblem, with mirrored legs.
+        c.create_oval(14, 15, 52, 53, fill='#301a2b', outline='#60253d')
+        for side in (-1, 1):
+            for y, end in [(27, 22), (31, 28), (36, 40), (41, 46)]:
+                c.create_line(33 + side*3, 34, 33 + side*9, y, 33 + side*11, end,
+                              fill='#ff5476', width=2, joinstyle=tk.ROUND)
+        c.create_oval(30, 26, 36, 32, fill='#ff5476', outline='')
+        c.create_oval(28, 32, 38, 43, fill='#ff5476', outline='')
+        c.create_text(62, 23, text='S P I D E Y', anchor='w', fill='#aab5ce',
+                      font=('Segoe UI', -10, 'bold'))
+        self._label = c.create_text(62, 42, anchor='w', fill='#ffffff',
+                                    font=('Segoe UI', -14, 'bold'))
+        self._bars = [c.create_line(x, 33, x, 35, width=3, capstyle=tk.ROUND)
+                      for x in range(146, 247, 5)]
+
+    def _meter(self, now):
+        state = self._state
+        speaking = state in ('SPEAKING', 'WAKE_DETECTED')
+        if not self.audio_sources:
+            return state, 0.0
+        mic, tts = self.audio_sources
+        if speaking:
+            stamp, rms = tts.level
+        elif state in ('SLEEPING', 'LISTENING'):
+            if mic.is_muted():
+                return 'MUTED', 0.0
+            stamp, rms = mic.level
+        else:
+            return state, 0.0
+        if now - stamp > .22:
+            return state, 0.0
+        # Compress the amplitude range so quiet syllables remain visible.
+        floor, span = (.003, .19) if speaking else (.002, .055)
+        return state, min(1.0, math.sqrt(max(0.0, rms - floor) / span))
+
     def _animate(self) -> None:
         if not self._canvas or not self._root:
             return
-        self._phase += 0.16
         c = self._canvas
-        c.delete('all')
-        bg, accent = STATE_COLORS.get(self._state, STATE_COLORS['SLEEPING'])
-        pulse = 2.5 * math.sin(self._phase) if self._state != 'SLEEPING' else 1.0 * math.sin(self._phase * 0.5)
-        r_outer = 29 + pulse
-        c.create_oval(36 - r_outer, 36 - r_outer, 36 + r_outer, 36 + r_outer, fill=bg, outline=accent, width=2.5)
-        # Inner spider-emblem core
-        c.create_polygon(36, 20, 43, 28, 36, 36, 29, 28, fill=accent, outline='')
-        c.create_polygon(36, 35, 44, 42, 36, 52, 28, 42, fill='#0F172A', outline=accent, width=1.4)
-        self._root.after(55, self._animate)
+        now = time.monotonic()
+        mode, target = self._meter(now)
+        thinking = mode in ('TRANSCRIBING', 'THINKING')
+        changed = mode != self._last_mode
+        if changed:
+            self._last_mode = mode
+            self._height = 0.0
+            label = {'SLEEPING': 'Ready', 'WAKE_DETECTED': 'Speaking',
+                     'TRANSCRIBING': 'Processing'}.get(mode, mode.title())
+            c.itemconfigure(self._label, text=label)
+            palette = ('#ff517c', '#ff9867') if mode in ('WAKE_DETECTED','SPEAKING') else (
+                ('#9383ff', '#e2a4ff') if thinking else ('#598aff', '#48ebfa'))
+            if mode in ('MUTED', 'ERROR', 'INTERRUPTED'):
+                palette = ('#7886a3', '#abb5cb')
+            for i, bar in enumerate(self._bars):
+                t = i / (len(self._bars)-1)
+                rgb = [round(int(palette[0][j:j+2],16)*(1-t) + int(palette[1][j:j+2],16)*t)
+                       for j in (1,3,5)]
+                c.itemconfigure(bar, fill='#%02x%02x%02x' % tuple(rgb))
+        previous = self._height
+        self._height += (target - previous) * (.65 if target > previous else .23)
+        if self._height < .01:
+            self._height = 0.0
+        if changed or thinking or previous or self._height:
+            for i, bar in enumerate(self._bars):
+                x = 146 + i*5
+                envelope = .25 + .75 * math.sin(math.pi*i/(len(self._bars)-1))
+                if thinking:
+                    amplitude = 6 * (.5 + .5 * math.sin(now*6 - i*.45))**3
+                else:
+                    wave = .62 + .25*math.sin(now*12 - i*.83) + .13*math.cos(now*19 + i*1.6)
+                    amplitude = 22 * self._height * wave
+                h = 1 + round(envelope * amplitude)
+                c.coords(bar, x, 34-h, x, 34+h)
+        self._root.after(32 if thinking or self._height else 75, self._animate)

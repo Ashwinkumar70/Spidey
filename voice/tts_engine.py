@@ -3,6 +3,8 @@
 import queue
 import re
 import threading
+import time
+import numpy as np
 from . import neural
 from typing import Any, Dict, List, Optional
 
@@ -30,6 +32,7 @@ class LocalTTSEngine:
         self.voice_id = voice_id
         self._queue: queue.Queue[Optional[str]] = queue.Queue()
         self._speaking = threading.Event()
+        self.level = (0.0, 0.0)
         self._interrupted = threading.Event()
         self._engine_lock = threading.Lock()
         self._active_engine = None
@@ -81,6 +84,7 @@ class LocalTTSEngine:
 
     def interrupt(self) -> None:
         self._interrupted.set()
+        self.level = (0.0, 0.0)
         while not self._queue.empty():
             try:
                 self._queue.get_nowait()
@@ -117,7 +121,11 @@ class LocalTTSEngine:
                             if self._interrupted.is_set():
                                 stream.abort()
                                 return False
-                            stream.write(pcm[offset:offset+2048])
+                            block = pcm[offset:offset+2048]
+                            stream.write(block)
+                            samples = np.frombuffer(block, dtype='<i2').astype(np.float32)
+                            rms = float(np.sqrt(np.mean(samples * samples))) / 32768
+                            self.level = (time.monotonic(), rms)
                             played = True
                 if played:
                     return True
@@ -128,9 +136,14 @@ class LocalTTSEngine:
                 self._speaking.clear()
         if pyttsx3 is None:
             return False
+        token = None
         try:
             self._speaking.set()
             eng = pyttsx3.init()
+            # Native Windows synthesis exposes word timing instead of PCM.
+            def word_started(name, location, length):
+                self.level = (time.monotonic(), min(.18, .045 + length * .015))
+            token = eng.connect('started-word', word_started)
             with self._engine_lock:
                 self._active_engine = eng
             eng.setProperty('rate', self.rate)
@@ -148,6 +161,8 @@ class LocalTTSEngine:
         except Exception:
             return False
         finally:
+            if token is not None:
+                eng.disconnect(token)
             with self._engine_lock:
                 self._active_engine = None
             self._speaking.clear()

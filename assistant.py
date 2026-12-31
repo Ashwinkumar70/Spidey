@@ -1,4 +1,7 @@
 import os, json, getpass, logging, webbrowser, sys
+from threading import Lock
+import numpy as np
+from voice.stt_engine import FasterWhisperSTT
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -29,9 +32,12 @@ BRAIN = SpideyBrain(ProviderManager(
     gemini=GeminiProvider(api_key=GEMINI_KEY or '', default_model=GEMINI_MODEL),
 ))
 VOICE_CONFIG = VoiceConfigStore()
+DICTATION = FasterWhisperSTT()
+DICTATION_LOCK = Lock()
 VOICE_STARTUP = WindowsStartupManager()
 WINDOWS_PLANNER = ActionPlanner()
-WINDOWS_EXECUTOR = ActionExecutor(settings_path=SETTINGS_PATH, gemini_provider=BRAIN.manager.gemini)
+WINDOWS_EXECUTOR = ActionExecutor(settings_path=SETTINGS_PATH, gemini_provider=BRAIN.manager.gemini,
+                                  nvidia_provider=BRAIN.manager.nvidia)
 ORCHESTRATOR = Orchestrator(BRAIN, WINDOWS_PLANNER, WINDOWS_EXECUTOR, Path(__file__).parent / "ai/tasks.sqlite3")
 
 def _sync_openai_from_module():
@@ -47,13 +53,17 @@ def answer(q, lang, detail, history=None):
     _sync_openai_from_module()
     return BRAIN.reply(q=q, lang=lang or 'en', detail=bool(detail), history=history)
 
+WEB_DIR = Path(__file__).resolve().parent / 'web'
+# Only expose these assets. Public URLs remain stable for existing clients.
 STATIC_FILES = {
-    '/styles.css': 'text/css',
-    '/three.min.js': 'application/javascript',
-    '/core.js': 'application/javascript',
-    '/markdown.js': 'application/javascript',
-    '/app.js': 'application/javascript',
+    '/styles.css': (WEB_DIR / 'css/styles.css', 'text/css'),
+    '/three.min.js': (WEB_DIR / 'vendor/three.min.js', 'application/javascript'),
+    **{
+        '/' + name: (WEB_DIR / 'js' / name, 'application/javascript')
+        for name in ('core.js', 'markdown.js', 'app.js', 'mic.js', 'live_voice.js')
+    },
 }
+
 
 class Handler(BaseHTTPRequestHandler):
     def reply(self,body,kind='text/plain',desktop=False):
@@ -74,7 +84,7 @@ class Handler(BaseHTTPRequestHandler):
             _sync_openai_from_module()
             st = BRAIN.manager.get_status()
             label = f"{st['provider']} · {st['model']}" if st['connected'] else 'Demo mode'
-            return self.reply(Path(__file__).with_name('index.html').read_text(encoding='utf8').replace('MODE_LABEL', escape(label)),'text/html')
+            return self.reply((WEB_DIR / 'index.html').read_text(encoding='utf8').replace('MODE_LABEL', escape(label)),'text/html')
         if self.path=='/status':
             _sync_openai_from_module()
             status = BRAIN.manager.get_status()
@@ -118,15 +128,33 @@ class Handler(BaseHTTPRequestHandler):
                 'audit': WINDOWS_EXECUTOR.audit.get_recent(25),
             }), 'application/json')
         if self.path in STATIC_FILES:
-            target = Path(__file__).with_name(self.path.lstrip('/'))
+            target, content_type = STATIC_FILES[self.path]
             if target.is_file():
-                return self.reply(target.read_text(encoding='utf8'), STATIC_FILES[self.path])
+                return self.reply(target.read_text(encoding='utf8'), content_type)
         return self.send_error(404)
     def do_POST(self):
-        if self.path not in ('/task/status', '/ask', '/ask_stream', '/provider', '/test_connection', '/personalization', '/voice/config', '/voice/speech', '/voice/action', '/windows/action') or self.headers.get('Origin')!=BASE or self.headers.get('Host')!=BASE[7:]:
+        if self.path not in ('/voice/prepare', '/voice/transcribe', '/task/status', '/ask', '/ask_stream', '/provider', '/test_connection', '/personalization', '/voice/config', '/voice/speech', '/voice/action', '/windows/action') or self.headers.get('Origin')!=BASE or self.headers.get('Host')!=BASE[7:]:
             return self.send_error(403)
         try:
             n=int(self.headers['Content-Length'])
+            if self.path == '/voice/transcribe':
+                if self.headers.get('Content-Type') != 'application/octet-stream' or n % 2 or not 3200 <= n <= 640000:
+                    return self.send_error(400)
+                raw = self.rfile.read(n)
+                if len(raw) != n:
+                    return self.send_error(400)
+                if not DICTATION_LOCK.acquire(False):
+                    return self.send_error(429)
+                try:
+                    cfg = VOICE_CONFIG.get()
+                    DICTATION.set_model_size(cfg['stt_model'])
+                    DICTATION.names = cfg.get('stt_names', '')
+                    audio = np.frombuffer(raw, dtype='<i2').astype(np.float32) / 32768
+                    result = DICTATION.transcribe(audio, language=cfg['stt_language'])
+                    return self.reply(json.dumps({'ok': result.ok, 'text': result.text,
+                                                  'language': result.language}), 'application/json')
+                finally:
+                    DICTATION_LOCK.release()
             limit = 512_000 if self.path == '/ask_stream' else 64_000
             if not 0 < n <= limit: raise ValueError
             d=json.loads(self.rfile.read(n))
@@ -137,7 +165,7 @@ class Handler(BaseHTTPRequestHandler):
                 if model is not None and (not isinstance(model, str) or len(model) > 256 or
                                           any(not 32 <= ord(c) <= 126 for c in model)):
                     return self.send_error(400)
-                if d.get('provider') not in (None, 'openai', 'gemini', 'ollama'):
+                if d.get('provider') not in (None, 'openai', 'gemini', 'ollama', 'nvidia', 'auto'):
                     return self.send_error(400)
         except (ValueError,KeyError,TypeError,AttributeError):
             return self.send_error(400)
@@ -146,6 +174,16 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == '/task/status':
             status = ORCHESTRATOR.status(token, cancel=d.get('cancel') is True)
             return self.reply(json.dumps(status), 'application/json')
+
+        if self.path == '/voice/prepare':
+            if not DICTATION_LOCK.acquire(False):
+                return self.send_error(429)
+            try:
+                DICTATION.set_model_size(VOICE_CONFIG.get()['stt_model'])
+                DICTATION.warm_up()
+            finally:
+                DICTATION_LOCK.release()
+            return self.reply('{}', 'application/json')
 
         if self.path == '/voice/speech':
             from voice.neural import wav_bytes
@@ -164,7 +202,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Cache-Control', 'no-store')
             self.send_header('Content-Length', str(len(sound)))
             self.end_headers()
-            self.wfile.write(sound)
+            try:
+                self.wfile.write(sound)
+            except ConnectionError:
+                # Talking over a reply cancels any queued audio download.
+                self.close_connection = True
             return
 
         if self.path == '/voice/config':
@@ -312,6 +354,7 @@ class Handler(BaseHTTPRequestHandler):
                     mode=d.get('mode'),
                     web_search=False if attached else (d.get('web_search') if isinstance(d.get('web_search'), bool) else None),
                     tools_enabled=tools_enabled,
+                    spoken=d.get('spoken') is True,
                 )
             )
             first_chunk = next(stream_it, '')
@@ -346,10 +389,20 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(out_text.encode('utf-8'))
 
+class DashboardServer(ThreadingHTTPServer):
+    # Windows allows two servers to bind the same port with SO_REUSEADDR.
+    allow_reuse_address = os.name != 'nt'
+
+
 if __name__=='__main__':
     logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(name)s: %(message)s')
-    server=ThreadingHTTPServer(('127.0.0.1',8765),Handler)
-    if not KEY and not GEMINI_KEY and BRAIN.manager.preferred_provider != 'ollama' and sys.stdin and sys.stdin.isatty():
+    try:
+        server = DashboardServer(('127.0.0.1', 8765), Handler)
+    except OSError as exc:
+        if getattr(exc, 'winerror', None) == 10048:
+            sys.exit(f'Port 8765 is in use. Check for an existing Spidey dashboard at {BASE}.')
+        raise
+    if not KEY and not GEMINI_KEY and not BRAIN.manager.nvidia.is_configured() and BRAIN.manager.preferred_provider != 'ollama' and sys.stdin and sys.stdin.isatty():
         KEY=getpass.getpass('OpenAI API key (hidden). Press Enter to skip: ').strip()
     _sync_openai_from_module()
     if KEY and BRAIN.manager.preferred_provider == 'openai':
